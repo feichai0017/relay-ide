@@ -8,6 +8,7 @@ use project::agent_server_store::{AllAgentServersSettings, CustomAgentServerSett
 use project::{AgentRegistryStore, RegistryAgent};
 use settings::{Settings, SettingsStore, update_settings_file};
 use ui::{ScrollableHandle, WithScrollbar, prelude::*};
+use workspace::Workspace;
 use workspace::item::{Item, ItemEvent};
 
 use crate::ui::registry::{self, RegistryAction, RegistryCard, RegistryFilter, RegistryPage};
@@ -25,6 +26,38 @@ pub struct AgentRegistryPage {
 }
 
 impl AgentRegistryPage {
+    pub(crate) fn open(
+        workspace: &mut Workspace,
+        agent_id: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let existing = workspace
+            .active_pane()
+            .read(cx)
+            .items()
+            .find_map(|item| item.downcast::<Self>());
+        let page = if let Some(page) = existing {
+            AgentRegistryStore::global(cx).update(cx, |store, cx| store.refresh(cx));
+            workspace.activate_item(&page, true, true, window, cx);
+            page
+        } else {
+            let page = cx.new(|cx| Self::new(window, cx));
+            workspace.add_item_to_active_pane(Box::new(page.clone()), None, true, window, cx);
+            page
+        };
+        if let Some(agent_id) = agent_id {
+            page.update(cx, |page, cx| {
+                page.filter = RegistryFilter::All;
+                page.query_editor.update(cx, |editor, cx| {
+                    editor.set_text(agent_id, window, cx);
+                    editor.select_all(&editor::actions::SelectAll, window, cx);
+                });
+                page.filters_changed(cx);
+            });
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let registry_store = AgentRegistryStore::global(cx);
         let query_editor = cx.new(|cx| {

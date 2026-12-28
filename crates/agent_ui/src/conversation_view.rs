@@ -846,6 +846,26 @@ pub enum AcpServerViewEvent {
     ActiveThreadChanged,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConversationStatus {
+    Connecting,
+    SignIn,
+    Ready,
+    Running,
+    Approval,
+    Question,
+    Idle,
+    Unconfirmed,
+    Error,
+}
+
+struct PendingInput<'a> {
+    session: acp_v2::SessionId,
+    status: ConversationStatus,
+    description: Option<&'a str>,
+    entry: Option<usize>,
+}
+
 impl EventEmitter<AcpServerViewEvent> for ConversationView {}
 
 pub struct ConversationView {
@@ -934,17 +954,89 @@ impl ConversationView {
     }
 
     pub fn root_thread_is_waiting_for_input(&self, cx: &App) -> bool {
-        let Some(root_thread) = self.root_thread_view() else {
-            return false;
-        };
-        let root_session_id = root_thread.read(cx).thread.read(cx).session_id().clone();
-        self.as_connected().is_some_and(|connected| {
-            let conversation = connected.conversation.read(cx);
-            conversation
-                .pending_tool_call(&root_session_id, cx)
-                .is_some()
-                || !conversation.elicitation_requests.is_empty()
+        self.pending_input(cx).is_some()
+    }
+
+    fn pending_input<'a>(&'a self, cx: &'a App) -> Option<PendingInput<'a>> {
+        let conversation = self.as_connected()?.conversation.read(cx);
+        if let Some((session, request)) =
+            conversation.pending_permission_request(self.root_session_id.as_ref()?, cx)
+        {
+            let thread = conversation.thread(&session)?.read(cx);
+            let tool = request
+                .legacy_tool_call_id()
+                .and_then(|id| thread.tool_call(id))
+                .or_else(|| ThreadView::permission_tool_call(thread, request.generic_request()?));
+            let description = request
+                .generic_request()
+                .map(|request| request.title.as_str())
+                .or_else(|| tool.map(|(_, tool)| tool.label.read(cx).source().as_ref()));
+            return Some(PendingInput {
+                session,
+                status: ConversationStatus::Approval,
+                description,
+                entry: tool.map(|(index, _)| index),
+            });
+        }
+        let (session, ids) = conversation.elicitation_requests.iter().next()?;
+        let thread = conversation.thread(session)?.read(cx);
+        let (index, elicitation) = thread.elicitation(ids.first()?)?;
+        Some(PendingInput {
+            session: session.clone(),
+            status: ConversationStatus::Question,
+            description: Some(&elicitation.request.message),
+            entry: Some(index),
         })
+    }
+
+    pub(crate) fn pending_input_description<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        self.pending_input(cx)?.description
+    }
+
+    pub(crate) fn status(&self, cx: &App) -> ConversationStatus {
+        let connected = match &self.server_state {
+            ServerState::Loading { .. } => return ConversationStatus::Connecting,
+            ServerState::LoadError { .. } => return ConversationStatus::Error,
+            ServerState::Connected(connected) => connected,
+        };
+        if !connected.auth_state.is_ok() {
+            return ConversationStatus::SignIn;
+        }
+        if let Some(input) = self.pending_input(cx) {
+            return input.status;
+        }
+        let Some(thread) = self.root_thread(cx) else {
+            return ConversationStatus::Connecting;
+        };
+        let thread = thread.read(cx);
+        if thread.had_error() || connected.has_thread_error(cx) {
+            return ConversationStatus::Error;
+        }
+        match thread.status() {
+            acp_thread::ThreadStatus::Unconfirmed => ConversationStatus::Unconfirmed,
+            acp_thread::ThreadStatus::Generating => ConversationStatus::Running,
+            acp_thread::ThreadStatus::Idle if thread.is_draft_thread() => ConversationStatus::Ready,
+            acp_thread::ThreadStatus::Idle => ConversationStatus::Idle,
+        }
+    }
+
+    pub(crate) fn focus_inbox_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(PendingInput { session, entry, .. }) = self.pending_input(cx) else {
+            if let Some(root) = self.root_session_id.clone() {
+                self.navigate_to_thread(root, window, cx);
+            } else {
+                self.activation_focus_handle(cx).focus(window, cx);
+            }
+            return;
+        };
+        let Some(view) = self.thread_view(&session) else {
+            self.activation_focus_handle(cx).focus(window, cx);
+            return;
+        };
+        self.navigate_to_thread(session, window, cx);
+        if let Some(index) = entry {
+            view.update(cx, |view, cx| view.scroll_to_entry(index, cx));
+        }
     }
 
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
@@ -2034,7 +2126,7 @@ impl ConversationView {
     /// User renames are stored in ThreadMetadataStore.
     /// Some agents can't set titles directly, so this should be checked
     /// when rendering the thread's title.
-    fn title_override(&self, cx: &App) -> Option<SharedString> {
+    pub(crate) fn title_override(&self, cx: &App) -> Option<SharedString> {
         ThreadMetadataStore::try_global(cx).and_then(|store| {
             store
                 .read(cx)

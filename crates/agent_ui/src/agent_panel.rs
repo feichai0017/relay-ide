@@ -1,3 +1,5 @@
+mod agent_hub;
+
 use std::{
     cell::Cell,
     fmt,
@@ -472,6 +474,16 @@ pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
+                .register_action(|workspace, _: &crate::OpenAgentHub, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.hub_expanded = true;
+                            panel.hub_inbox_only = false;
+                            cx.notify();
+                        });
+                        workspace.focus_panel::<AgentPanel>(window, cx);
+                    }
+                })
                 .register_action(|workspace, _: &NewThread, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| {
@@ -1238,6 +1250,8 @@ pub struct AgentPanel {
     last_created_entry_kind: AgentPanelEntryKind,
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
+    hub_expanded: bool,
+    hub_inbox_only: bool,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
     #[cfg(test)]
@@ -1659,6 +1673,8 @@ impl AgentPanel {
             draft_thread: None,
             persist_selected_agent_task: Task::ready(()),
             retained_threads: HashMap::default(),
+            hub_expanded: true,
+            hub_inbox_only: false,
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
             #[cfg(test)]
@@ -6758,6 +6774,9 @@ impl Render for AgentPanel {
                 }
             }))
             .child(self.render_toolbar(window, cx))
+            .when(self.has_open_project(cx), |panel| {
+                panel.child(self.render_agent_hub(cx))
+            })
             .children(self.render_new_user_onboarding(window, cx))
             .map(|parent| match self.visible_surface() {
                 VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
@@ -10013,7 +10032,7 @@ mod tests {
         (panel, cx)
     }
 
-    async fn setup_visible_panel(
+    pub(super) async fn setup_visible_panel(
         cx: &mut TestAppContext,
     ) -> (Entity<AgentPanel>, VisualTestContext) {
         setup_visible_panel_with_sidebar(cx, true).await

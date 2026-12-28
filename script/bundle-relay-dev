@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+export ZED_RELEASE_CHANNEL=dev
+cargo build --locked -p zed -p cli --bin relay --bin cli \
+    --features gpui_platform/runtime_shaders,util/debug-embed
+
+build_dir="${CARGO_TARGET_DIR:-target}/debug"
+app="$build_dir/Relay Dev.app"
+contents="$app/Contents"
+resources="crates/zed/resources"
+version=$("$build_dir/relay" --version)
+version=${version#relay }
+
+mkdir -p "$contents/MacOS" "$contents/Resources" "$build_dir/Relay.iconset"
+cp "$build_dir/relay" "$build_dir/cli" "$contents/MacOS/"
+cp "$resources/Document.icns" "$contents/Resources/"
+cp "$resources/app-icon-dev.png" "$build_dir/Relay.iconset/icon_512x512.png"
+cp "$resources/app-icon-dev@2x.png" "$build_dir/Relay.iconset/icon_512x512@2x.png"
+iconutil -c icns "$build_dir/Relay.iconset" -o "$contents/Resources/Relay.icns"
+
+cat > "$contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>io.github.feichai0017.Relay-Dev</string>
+    <key>CFBundleName</key><string>Relay Dev</string>
+    <key>CFBundleDisplayName</key><string>Relay Dev</string>
+    <key>CFBundleIconFile</key><string>Relay.icns</string>
+    <key>CFBundleExecutable</key><string>relay</string>
+    <key>CFBundleVersion</key><string>$version</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    $(cat "$resources"/info/*.plist)
+</dict>
+</plist>
+PLIST
+
+plutil -lint "$contents/Info.plist"
+codesign --force --deep --sign - "$app"
+codesign --verify --deep --strict "$app"
+echo "$app"

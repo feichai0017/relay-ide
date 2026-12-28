@@ -7,6 +7,9 @@ use std::{env, str::FromStr, sync::LazyLock};
 use gpui::{App, Global};
 use semver::Version;
 
+/// Kept separate from the upstream version used for protocol compatibility.
+pub const RELAY_VERSION: &str = "0.1.0";
+
 const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 
 /// stable | dev | nightly | preview
@@ -44,10 +47,10 @@ pub static RELEASE_CHANNEL: LazyLock<ReleaseChannel> =
 #[cfg(target_os = "windows")]
 pub fn app_identifier() -> &'static str {
     match *RELEASE_CHANNEL {
-        ReleaseChannel::Dev => "Zed-Editor-Dev",
-        ReleaseChannel::Nightly => "Zed-Editor-Nightly",
-        ReleaseChannel::Preview => "Zed-Editor-Preview",
-        ReleaseChannel::Stable => "Zed-Editor-Stable",
+        ReleaseChannel::Dev => "Relay-Editor-Dev",
+        ReleaseChannel::Nightly => "Relay-Editor-Nightly",
+        ReleaseChannel::Preview => "Relay-Editor-Preview",
+        ReleaseChannel::Stable => "Relay-Editor-Stable",
     }
 }
 
@@ -199,16 +202,17 @@ impl ReleaseChannel {
 
     /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
     pub fn poll_for_updates(&self) -> bool {
-        !matches!(self, ReleaseChannel::Dev)
+        // Upstream updates would replace the fork with Zed.
+        false
     }
 
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
         match self {
-            ReleaseChannel::Dev => "Zed Dev",
-            ReleaseChannel::Nightly => "Zed Nightly",
-            ReleaseChannel::Preview => "Zed Preview",
-            ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Dev => "Relay Dev",
+            ReleaseChannel::Nightly => "Relay Nightly",
+            ReleaseChannel::Preview => "Relay Preview",
+            ReleaseChannel::Stable => "Relay",
         }
     }
 
@@ -227,19 +231,19 @@ impl ReleaseChannel {
         if cfg!(target_os = "windows") {
             // Must match the AppUserModelID on the Windows installer's shortcuts.
             match self {
-                ReleaseChannel::Dev => "ZedIndustries.Zed.Dev",
-                ReleaseChannel::Nightly => "ZedIndustries.Zed.Nightly",
-                ReleaseChannel::Preview => "ZedIndustries.Zed.Preview",
-                ReleaseChannel::Stable => "ZedIndustries.Zed",
+                ReleaseChannel::Dev => "Feichai0017.Relay.Dev",
+                ReleaseChannel::Nightly => "Feichai0017.Relay.Nightly",
+                ReleaseChannel::Preview => "Feichai0017.Relay.Preview",
+                ReleaseChannel::Stable => "Feichai0017.Relay",
             }
         } else {
             // Used as the Wayland application ID and X11 WM_CLASS.
             // Must also match the macOS bundle identifier.
             match self {
-                ReleaseChannel::Dev => "dev.zed.Zed-Dev",
-                ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
-                ReleaseChannel::Preview => "dev.zed.Zed-Preview",
-                ReleaseChannel::Stable => "dev.zed.Zed",
+                ReleaseChannel::Dev => "io.github.feichai0017.Relay-Dev",
+                ReleaseChannel::Nightly => "io.github.feichai0017.Relay-Nightly",
+                ReleaseChannel::Preview => "io.github.feichai0017.Relay-Preview",
+                ReleaseChannel::Stable => "io.github.feichai0017.Relay",
             }
         }
     }
