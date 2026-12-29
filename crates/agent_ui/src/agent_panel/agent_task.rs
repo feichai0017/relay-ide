@@ -23,6 +23,7 @@ use workspace::{
 use super::{
     AgentPanel, CreateThreadOptions,
     agent_hub::{PROVIDERS, installed_provider},
+    agent_plan::AgentPlan,
     agent_workbench::{
         AgentWorkbench, add_repository, create_isolated_workspace, owner_in_window, review,
         source_repository, visit_conversation,
@@ -82,7 +83,11 @@ struct Team {
     assignments: Vec<Assignment>,
 }
 
-fn checked_root(owner: &WeakEntity<Workspace>, window: &Window, cx: &App) -> Result<PathBuf> {
+pub(super) fn checked_root(
+    owner: &WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) -> Result<PathBuf> {
     let (_, workspace) = owner_in_window(owner, window, cx)?;
     let project = workspace.read(cx).project().read(cx);
     let repository = source_repository(project, cx)?;
@@ -94,21 +99,20 @@ fn checked_root(owner: &WeakEntity<Workspace>, window: &Window, cx: &App) -> Res
     Ok(repository.read(cx).work_directory_abs_path.to_path_buf())
 }
 
-fn adapter(
+pub(super) fn adapter(
     owner: &WeakEntity<Workspace>,
-    role: &Role,
+    (provider, name): (&str, &str),
     window: &Window,
     cx: &App,
 ) -> Result<AgentId> {
     let (_, workspace) = owner_in_window(owner, window, cx)?;
-    let (provider, name) = role.provider()?;
     let project = workspace.read(cx).project().read(cx);
     let servers = project.agent_server_store().read(cx);
     installed_provider(servers.external_agents(), provider, name)
         .with_context(|| format!("Install {name} in Agent Workbench first"))
 }
 
-fn progress(view: &ConversationView, cx: &App) -> Progress {
+pub(super) fn progress(view: &ConversationView, cx: &App) -> Progress {
     let status = view.status(cx);
     let thread = view.root_thread(cx);
     let thread = thread.as_ref().map(|thread| thread.read(cx));
@@ -190,7 +194,7 @@ impl Assignment {
                 "Agent resumed before retry. Inspect the original conversation."
             );
         }
-        let (_, name) = role.provider()?;
+        let (provider, name) = role.provider()?;
         let mut instructions = role.instructions.clone();
         if !handoff.is_empty() {
             instructions.push_str("\n\nMerged prerequisites (reference only)\n");
@@ -201,7 +205,7 @@ impl Assignment {
         }
         let brief = Brief {
             name,
-            agent: adapter(&self.workspace, role, window, cx)?,
+            agent: adapter(&self.workspace, (provider, name), window, cx)?,
             instructions,
         };
         let view = panel
@@ -247,7 +251,7 @@ impl Team {
             );
             for role in &record.roles {
                 if role.progress != Progress::Done {
-                    adapter(source, role, window, cx)?;
+                    adapter(source, role.provider()?, window, cx)?;
                 }
             }
             anyhow::Ok(owner_in_window(source, window, cx)?.0.downgrade())
@@ -300,7 +304,7 @@ impl Team {
                     "Worktree changed"
                 );
                 if role.progress != Progress::Done {
-                    adapter(&owner, role, window, cx)?;
+                    adapter(&owner, (provider, name), window, cx)?;
                 }
                 let panel = workspace
                     .read(cx)
@@ -442,7 +446,12 @@ pub(super) struct AgentTask {
     subscriptions: Vec<Subscription>,
 }
 
-fn input(placeholder: &str, lines: usize, window: &mut Window, cx: &mut App) -> Entity<Editor> {
+pub(super) fn input(
+    placeholder: &str,
+    lines: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Editor> {
     cx.new(|cx| {
         let mut editor = if lines == 1 {
             Editor::single_line(window, cx)
@@ -571,16 +580,8 @@ impl AgentTask {
                 if instructions.is_empty() {
                     continue;
                 }
-                let role = Role {
-                    provider: provider.into(),
-                    instructions,
-                    attempts: 0,
-                    retries: 0,
-                    worker: None,
-                    progress: Progress::Pending,
-                    session: None,
-                };
-                adapter(&self.source, &role, window, cx)?;
+                let role = Role::new(provider, instructions);
+                adapter(&self.source, role.provider()?, window, cx)?;
                 roles.push(role);
             }
             ensure!(!roles.is_empty(), "Fill in at least one assignment");
@@ -593,18 +594,10 @@ impl AgentTask {
                 record
             } else {
                 Record {
-                    id: uuid::Uuid::new_v4(),
-                    version: 1,
-                    created: chrono::Utc::now().timestamp_millis(),
-                    target: Target::capture(binary, root)?,
-                    roles,
-                    goal,
                     command,
                     retry_limit,
                     dependencies,
-                    handoff: None,
-                    merging: None,
-                    merged: None,
+                    ..Record::new(Target::capture(binary, root)?, goal, roles)
                 }
             };
             let lease = TaskStore::local().acquire(&mut record, resume)?;
@@ -1052,7 +1045,41 @@ impl AgentTask {
         cx.notify();
     }
 
-    fn status(&self, cx: &App) -> (String, Color) {
+    pub(super) fn record(&self) -> Option<&Record> {
+        self.record.as_ref()
+    }
+
+    pub(super) fn start_planned(
+        source: WeakEntity<Workspace>,
+        panel: &Entity<AgentPanel>,
+        record: Record,
+        lease: Lease,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let task = cx.new(|cx| Self::restore(source, record.clone(), window, cx));
+        task.update(cx, |task, cx| task.run(record, Arc::new(lease), window, cx));
+        panel.update(cx, |panel, cx| {
+            panel.relay_tasks.push(task);
+            cx.emit(super::AgentPanelEvent::EntryChanged);
+            cx.notify();
+        });
+    }
+
+    pub(super) fn can_resume(&self) -> bool {
+        self.record.is_some()
+            && self.merged.is_none()
+            && self.lease.is_none()
+            && self.busy.is_none()
+    }
+
+    pub(super) fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_resume() {
+            self.execute(Operation::Dispatch, window, cx);
+        }
+    }
+
+    pub(super) fn status(&self, cx: &App) -> (String, Color) {
         if let Some(operation) = self.busy {
             return (operation.label().into(), Color::Accent);
         }
@@ -1139,7 +1166,7 @@ impl AgentTask {
         .into()
     }
 
-    fn field(editor: &Entity<Editor>, cx: &App) -> impl IntoElement {
+    pub(super) fn field(editor: &Entity<Editor>, cx: &App) -> impl IntoElement {
         div()
             .w_full()
             .min_w_0()
@@ -1270,6 +1297,17 @@ impl AgentTask {
                         .child(dispatch),
                 ),
             )
+    }
+
+    pub(super) fn role_view(
+        &self,
+        index: usize,
+    ) -> Option<(WeakEntity<Workspace>, Entity<ConversationView>)> {
+        if self.merged.is_some() {
+            return None;
+        }
+        let assignment = self.team.as_ref()?.assignments.get(index)?;
+        Some((assignment.workspace.clone(), assignment.view()?))
     }
 
     fn render_assignment(
@@ -1535,6 +1573,10 @@ impl Item for AgentTask {
 impl Render for AgentTask {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (status, color) = self.status(cx);
+        let plan_id = self
+            .record
+            .as_ref()
+            .and_then(|record| record.plan.as_ref()?.id());
         let source = self.source.clone();
         let root = source
             .upgrade()
@@ -1574,6 +1616,11 @@ impl Render for AgentTask {
                         }),
                 )
             })
+            .child(
+                Button::new("task-planner", "Task Planner")
+                    .label_size(LabelSize::Small)
+                    .on_click(move |_, window, cx| AgentPlan::open_here(plan_id, window, cx)),
+            )
             .child(
                 Button::new("task-workbench", "Workbench")
                     .label_size(LabelSize::Small)

@@ -1,8 +1,10 @@
 mod agent_hub;
+mod agent_plan;
 mod agent_task;
 mod agent_workbench;
 mod session_diff;
 mod task_merge;
+mod task_plan;
 mod task_store;
 
 use std::{
@@ -479,6 +481,9 @@ pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
+                .register_action(|workspace, _: &crate::OpenTaskPlanner, window, cx| {
+                    agent_plan::AgentPlan::open(workspace, window, cx);
+                })
                 .register_action(|workspace, _: &crate::OpenTaskCenter, window, cx| {
                     agent_task::AgentTask::open(workspace, false, window, cx);
                 })

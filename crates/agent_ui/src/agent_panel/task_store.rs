@@ -61,6 +61,18 @@ pub(super) struct Role {
 }
 
 impl Role {
+    pub fn new(provider: &str, instructions: String) -> Self {
+        Self {
+            provider: provider.into(),
+            instructions,
+            worker: None,
+            attempts: 0,
+            retries: 0,
+            progress: Progress::Pending,
+            session: None,
+        }
+    }
+
     pub fn provider(&self) -> Result<(&'static str, &'static str)> {
         PROVIDERS
             .into_iter()
@@ -93,12 +105,26 @@ impl Role {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Plan {
+    pub requirement: String,
+    pub steps: Vec<Dependency>,
+}
+
+impl Plan {
+    pub fn id(&self) -> Option<Uuid> {
+        self.steps.first().map(|step| step.id)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Record {
     pub version: u8,
     pub id: Uuid,
     pub created: i64,
     pub target: Target,
     pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
     pub command: String,
     pub dependencies: Vec<Dependency>,
     pub roles: Vec<Role>,
@@ -109,6 +135,24 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub fn new(target: Target, goal: String, roles: Vec<Role>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            version: 1,
+            created: chrono::Utc::now().timestamp_millis(),
+            target,
+            roles,
+            goal,
+            plan: None,
+            command: String::new(),
+            retry_limit: 0,
+            dependencies: Vec::new(),
+            handoff: None,
+            merging: None,
+            merged: None,
+        }
+    }
+
     pub fn dependency(&self) -> Dependency {
         Dependency {
             id: self.id,
@@ -147,6 +191,19 @@ impl Record {
             ensure!(
                 self.id != parent.id && dependencies.insert(parent.id),
                 "Invalid task dependency"
+            );
+        }
+        if let Some(plan) = &self.plan {
+            let index = plan
+                .steps
+                .iter()
+                .position(|step| step == &self.dependency())
+                .context("Missing step in saved plan")?;
+            ensure!(
+                self.dependencies
+                    .iter()
+                    .all(|parent| { plan.steps.iter().take(index).any(|step| step == parent) }),
+                "Invalid plan dependency"
             );
         }
         Ok(())
@@ -229,6 +286,9 @@ impl TaskStore {
         .with_context(|| format!("Cannot read saved task {id}"))?;
         ensure!(record.id == id, "Saved task ID mismatch");
         record.validate()?;
+        if let Some(first) = record.plan.as_ref().and_then(Plan::id) {
+            ensure!(self.path(first).try_exists()?, "Incomplete plan");
+        }
         Ok(record)
     }
 
@@ -257,6 +317,41 @@ impl TaskStore {
         }
         records.sort_by_key(|task| task.created);
         Ok(records)
+    }
+
+    pub fn publish(&self, mut records: Vec<Record>) -> Result<Vec<(Record, Lease)>> {
+        let plan = records
+            .first()
+            .and_then(|record| record.plan.as_ref())
+            .context("Empty plan")?;
+        ensure!(
+            plan.steps
+                .iter()
+                .cloned()
+                .eq(records.iter().map(Record::dependency))
+                && records
+                    .iter()
+                    .all(|record| record.plan.as_ref() == Some(plan)),
+            "Incomplete plan"
+        );
+        // The first step doubles as the publication marker. A crash partway through
+        // creation must never expose a runnable prefix of an uncommitted plan.
+        let mut saved: Vec<(Record, Lease)> = Vec::new();
+        while let Some(mut record) = records.pop() {
+            match self.acquire(&mut record, false) {
+                Ok(lease) => saved.push((record, lease)),
+                Err(error) => {
+                    for (task, _lease) in saved {
+                        if let Err(cleanup) = fs::remove_file(self.path(task.id)) {
+                            log::error!("Cleaning up unpublished step {}: {cleanup}", task.id);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        saved.reverse();
+        Ok(saved)
     }
 
     pub fn acquire(&self, record: &mut Record, resume: bool) -> Result<Lease> {
@@ -318,6 +413,160 @@ mod tests {
     use super::*;
     use util::command::new_std_command;
 
+    use super::super::task_plan::{Destination, parse, prompt};
+    use serde_json::json;
+
+    fn proposal() -> serde_json::Value {
+        json!({"tasks":[
+            {"id":3,"repo":1,"title":"集成测试","after":[2],
+             "assignments":[{"agent":"Claude Code","instructions":"覆盖空输入用例"}]},
+            {"id":1,"repo":1,"title":"导入接口","after":[],
+             "assignments":[{"agent":"Codex","instructions":"解析请求"},
+                            {"agent":"Claude Code","instructions":"添加路由"}]},
+            {"id":2,"repo":2,"title":"客户端","after":[],
+             "assignments":[{"agent":"Antigravity","instructions":"实现客户端接口"}]}
+        ]})
+    }
+
+    fn catalog(root: &Path) -> Result<Vec<Destination>> {
+        Ok(vec![
+            Destination {
+                target: task(&root.join("api"), "API")?.target,
+                agents: vec!["Codex", "Claude Code"],
+            },
+            Destination {
+                target: task(&root.join("client"), "Client")?.target,
+                agents: vec!["Antigravity"],
+            },
+        ])
+    }
+
+    #[test]
+    fn plan_sorts_branches_links_same_target_and_recovers_after_restart() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = TaskStore {
+            directory: directory.path().join("tasks"),
+        };
+        let catalog = catalog(directory.path())?;
+        let goal = "增加批量导入";
+        let message = prompt(goal, &catalog)?;
+        assert!(message.contains(goal) && message.contains("Antigravity"));
+        assert!(!message.contains(&directory.path().display().to_string()));
+        let json = format!("计划已生成。\n```json\n{}\n```", proposal());
+        let records = parse(goal, &catalog, &json)?;
+        let [api, client, tests] = records.as_slice() else {
+            anyhow::bail!("expected three tasks");
+        };
+        assert_eq!(api.goal, "导入接口");
+        assert_eq!(api.roles.len(), 2);
+        assert!(api.dependencies.is_empty() && client.dependencies.is_empty());
+        assert_eq!(tests.dependencies, [client.dependency(), api.dependency()]);
+        assert_eq!(
+            tests.roles.first().context("role")?.provider,
+            agent_servers::CLAUDE_AGENT_ID
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.command.is_empty() && record.retry_limit == 0)
+        );
+        let mut pending = tests.clone();
+        let mut saved = store.publish(records)?;
+        assert!(!pending.release(&store)?);
+        for (record, lease) in saved.iter_mut().take(2) {
+            assert!(record.release(&store)?);
+            git(
+                &record.target.root,
+                &["commit", "--allow-empty", "-m", &record.goal],
+            )?;
+            record.merged = Some(git(&record.target.root, &["rev-parse", "HEAD"])?);
+            lease.save(record)?;
+        }
+        drop(saved);
+        let _lease = store.acquire(&mut pending, true)?;
+        assert!(pending.release(&store)?);
+        assert_eq!(
+            pending.target.base,
+            git(&pending.target.root, &["rev-parse", "HEAD"])?
+        );
+        assert_eq!(pending.plan.as_ref().context("plan")?.requirement, goal);
+        let handoff = pending.handoff.context("handoff")?;
+        assert!(
+            handoff.contains("导入接口") && handoff.contains("客户端") && !handoff.contains(goal)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_rejects_cycles_unauthorized_targets_agents_or_shell_commands() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = catalog(directory.path())?;
+        for (path, value) in [
+            ("/tasks/0/after", json!([3])),
+            ("/tasks/0/after", json!([1, 1])),
+            ("/tasks/0/after", json!([99])),
+            ("/tasks/2/after", json!([3])),
+            ("/tasks/2/id", json!(1)),
+            ("/tasks/0/repo", json!(3)),
+            ("/tasks/0/repo", json!(0)),
+            ("/tasks/0/title", json!("   ")),
+            ("/tasks/1/assignments/0/agent", json!("Claude Code")),
+            ("/tasks/1/assignments/0/instructions", json!("")),
+            ("/tasks/2/assignments/0/agent", json!("Codex")),
+            ("/tasks/2/assignments/0/agent", json!("Custom")),
+            ("/tasks/2/assignments", json!([])),
+        ] {
+            let mut invalid = proposal();
+            *invalid.pointer_mut(path).context("proposal field")? = value;
+            assert!(
+                parse("goal", &catalog, &invalid.to_string()).is_err(),
+                "{path}"
+            );
+        }
+        let mut invalid = proposal();
+        invalid
+            .pointer_mut("/tasks/1")
+            .context("step")?
+            .as_object_mut()
+            .context("object")?
+            .insert("command".into(), json!("echo unexpected"));
+        for bad in [
+            invalid.to_string(),
+            "bad reply".into(),
+            json!({"tasks":[]}).to_string(),
+            "x".repeat(150_000),
+        ] {
+            assert!(parse("goal", &catalog, &bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unpublished_steps_are_hidden_and_batch_failure_rolls_back() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = TaskStore {
+            directory: directory.path().join("tasks"),
+        };
+        let catalog = catalog(directory.path())?;
+        let mut records = parse("Goal", &catalog, &proposal().to_string())?;
+        let mut interrupted = records.last().context("task")?.clone();
+        let lease = store.acquire(&mut interrupted, false)?;
+        assert!(store.read(interrupted.id).is_err());
+        assert!(store.list(&interrupted.target.root)?.is_empty());
+        drop(lease);
+        let mut batch = parse("Different goal", &catalog, &proposal().to_string())?;
+        batch.first_mut().context("first")?.roles.clear();
+        let paths = batch
+            .iter()
+            .map(|record| store.path(record.id))
+            .collect::<Vec<_>>();
+        assert!(store.publish(batch).is_err());
+        assert!(paths.iter().all(|path| !path.exists()));
+        records.pop();
+        assert!(store.publish(records).is_err());
+        Ok(())
+    }
+
     fn git(root: &Path, arguments: &[&str]) -> Result<String> {
         let result = new_std_command("git")
             .current_dir(root)
@@ -363,6 +612,7 @@ mod tests {
             created: 0,
             target: Target::capture("git".into(), root.to_owned())?,
             goal: goal.into(),
+            plan: None,
             command: "echo passed".into(),
             dependencies: Vec::new(),
             roles: vec![role()],

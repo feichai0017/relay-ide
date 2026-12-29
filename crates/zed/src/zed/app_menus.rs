@@ -52,6 +52,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             "Agent Workbench",
             agent_ui::OpenAgentWorkbench,
         ));
+        view_items.push(MenuItem::action("Task Planner", agent_ui::OpenTaskPlanner));
         view_items.push(MenuItem::action(
             "Task & Merge Center",
             agent_ui::OpenTaskCenter,

@@ -3,7 +3,7 @@
 
 # Relay
 
-Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. Version 0.5 saves tasks locally, links dependent work across repositories and lets agents retry failed assignments in their existing Git worktrees.
+Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. In version 0.6, Task Planner turns one requirement into a set of assignments and dependencies. Review the plan, start it and track progress across repositories.
 
 ## 本地使用
 
@@ -17,7 +17,18 @@ Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for wor
 
 直接写入的快照只保留在本次加载的会话中。历史会话能展示哪些改动取决于适配器重新提供的记录。仅通过终端写入且没有上报的修改请在 Git 面板检查。只有补丁、缺少原文或新增的文件只提供预览。跨仓库恢复会打开来源项目。文件有后续变化或未保存编辑时，Relay 会停止恢复。
 
-### 任务编排与合并
+### V0.6 从一句需求开始
+
+1. 打开 **View → Task Planner**，或从 **Agent Workbench** 点 **Task Planner**。如果已经有计划，点 **New plan**。在 **Requirement** 输入需求，例如「给服务端添加 CSV 导出接口，客户端接入并补上空结果测试」。
+2. 默认选中当前符合条件的仓库。跨仓库时，先用工作台添加项目，再点选参与的仓库。第一项是主仓库 **Primary**。在 **Plan with** 选择已安装的 Codex、Claude Code 或 Antigravity，点 **Generate plan**。单仓库可直接用默认选项。
+3. 规划 Agent 会收到需求、所选仓库名、分支名及各仓库可用的 Agent 名称。Relay 为它在主仓库创建独立的 Worktree，并要求只读查看和返回计划。实际权限由适配器控制。需要登录或回复时可点 **Open planner chat** 或对应状态，处理后回到原来的规划标签页。
+4. 查看每项任务的目标仓库、分支、分工与前置任务。要修改需求并重新规划，点 **Change requirement**。可以按需开启自动重试。点 **Start plan** 后，Relay 保存整组任务并分派当前能开始的工作。规划和执行都会调用所选服务，可能产生费用。
+5. 进度页分别显示完成的分工和已合并的任务。点 Agent 状态进入会话，点 **Open task** 检查冲突、测试并确认合并。独立仓库可以并行，同仓库的并行分工使用各自的 Worktree，一起测试和合并。同一仓库的不同任务按顺序合并，所有前置任务都合并后，下游才会自动启动。
+6. 重启后重新打开任一参与任务的仓库，在 **Task Planner** 选择历史计划。缺少项目时点 **Open repository**，再点 **Resume plan** 继续。已完成的分工会跳过，之前失败或停止的分工需要手动 **Retry**。继续前请检查外部操作，合并前重新审阅并测试。
+
+每份计划最多 12 项任务、24 份分工。循环依赖、未知的仓库或 Agent、额外的命令字段和格式错误都会阻止分派。可修改需求或更换规划 Agent 再试。每个执行 Agent 收到本任务的标题、自己的分工和前置合并信息。规划结果可能引用原需求中的内容，分派前请确认可以共享。已启动计划的原始需求和步骤随任务保存在本机，未启动的草稿不会跨重启保留。请勿填写密钥。
+
+### 手动分工与合并
 
 1. 使用 Git 2.38 或更新版本，打开受信任的本地仓库根目录，切到已有提交的目标分支。选择 **View → Task & Merge Center**，或在 **Agent Workbench** 的仓库下点 **New task**。每个任务对应一个仓库、一个目标分支和分派时的提交。
 2. 在 **Shared goal** 填写共同目标，例如「支持批量导入」。分别让 Codex 写解析器、Claude Code 接入 API、Antigravity 补边界测试。不参加的 Agent 留空。点 **Dispatch assignments**，每个参与者会在独立的 Worktree 收到共同目标和自己的分工。点状态查看会话或审批，点 **Diff** 审阅单个 Agent 的改动。
@@ -53,6 +64,18 @@ Choose **View → Agent Workbench**, click **Workbench** in Agent Hub, or run **
 The provider buttons under **New worktree** use the editor’s Git worktree service. Each launch creates a fresh detached checkout of the selected repository’s HEAD in the configured `git.worktree_directory`. It leaves uncommitted work in place. Open a single trusted local repository root per project to enable this action. The normal create-worktree setup hooks apply. Worktrees share Git metadata and provider permissions still govern access outside the working directory. Create a branch in the new checkout before committing work you want to keep.
 
 **Inbox** filters to conversations awaiting approval, a reply or sign-in. Select a request to review the original agent’s full prompt and options. **Diff** keeps session reviews from multiple projects in the same editor. Restoring a change opens the original project after validation. **Git diff** switches to the selected project’s uncommitted changes, including changes made outside ACP.
+
+## Use Task Planner
+
+Choose **View → Task Planner** or run **agent: open task planner**. Enter a requirement. The current eligible project is selected by default. Use Agent Workbench to add more trusted repositories, then select the ones to include in your plan. The first selection is the primary repository.
+
+Choose an installed planner under **Plan with** and select **Generate plan**. Relay sends the requirement, selected repository names, branches and available agent names to that agent. It asks the planner to inspect a separate checkout of the primary repository read-only. The adapter controls actual permissions. Planning and execution may incur provider charges. Review requests in the planner conversation and return to the original planner tab.
+
+Review the proposed assignments, branches and dependencies. **Change requirement** lets you revise the request and regenerate. Plans can contain up to 12 tasks and 24 assignments. Invalid replies, cycles, unavailable providers, unknown repositories and unexpected fields block dispatch. Each worker receives its task title, its own instructions and merged prerequisite references. Check what each provider will receive before you select **Start plan**.
+
+Tasks in separate repositories can run in parallel. Assignments in one task use separate worktrees and merge together. Relay orders tasks on the same target so each starts from the previous merge. The dashboard tracks completed assignments separately from merged tasks. Select an agent status for its conversation or **Open task** for review, tests and local merge confirmation. Dependent tasks start only after all their prerequisites merge.
+
+After restart, reopen a participating repository, select the saved plan, use **Open repository** for any missing projects and select **Resume plan**. Completed assignments are skipped. Stopped and failed assignments still need **Retry**. Started plans store the original requirement and steps in local task records. Keep secrets out of these fields. Draft plans do not survive a restart.
 
 ## Use Task & Merge Center
 
@@ -96,7 +119,7 @@ Relay groups completed tool diffs and direct ACP file writes by user message. It
 
 **Restore file** requires an existing local project file with complete before and after text. A selection with multiple distinct restorable files also offers **Restore turn** or **Restore session**. Relay asks for confirmation and checks every file against its recorded result before editing any buffer. New files, patch-only reports and incomplete snapshots are preview-only. Unsaved edits, conflicts and changed files block restore. Restores are undoable in each editor and follow your autosave settings. The conversation history stays intact.
 
-Run `cargo test --locked -p agent_ui --lib -- agent_task task_store task_merge agent_workbench agent_hub session_diff` for focused tests. These use simulated ACP agents and temporary Git repositories and need no provider credentials.
+Run `cargo test --locked -p agent_ui --lib -- agent_plan task_plan agent_task task_store task_merge agent_workbench agent_hub session_diff` for focused tests. These use simulated ACP agents and temporary Git repositories and need no provider credentials.
 
 ### Upstream
 

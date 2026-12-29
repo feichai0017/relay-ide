@@ -1,0 +1,1142 @@
+use std::path::{Path, PathBuf};
+
+use agent_client_protocol::v2::schema as acp;
+use anyhow::{Context as _, Result, ensure};
+use collections::{HashMap, HashSet};
+use editor::Editor;
+use gpui::{
+    AppContext as _, AsyncWindowContext, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    Subscription, Task, WeakEntity,
+};
+use project::git_store::GitStoreEvent;
+use ui::{ProgressBar, Tooltip, prelude::*};
+use util::{ResultExt as _, truncate_and_trailoff};
+use uuid::Uuid;
+use workspace::{
+    MultiWorkspace, PathList, Workspace,
+    item::{Item, ItemEvent},
+    notifications::{NotifyResultExt as _, NotifyTaskExt as _},
+};
+
+use super::{
+    AgentPanel, AgentPanelEvent, CreateThreadOptions,
+    agent_hub::{PROVIDERS, installed_provider},
+    agent_task::{AgentTask, adapter, checked_root, input, progress},
+    agent_workbench::{
+        AgentWorkbench, add_repository, create_isolated_workspace, owner_in_window,
+        source_repository, visit_conversation,
+    },
+    task_merge::Target,
+    task_plan::{self, Destination},
+    task_store::{Plan, Progress, Record, TaskStore},
+};
+use crate::{
+    AgentInitialContent, AgentThreadSource, ConversationView, conversation_view::ConversationStatus,
+};
+
+#[derive(Clone)]
+struct Source {
+    owner: WeakEntity<Workspace>,
+    root: PathBuf,
+    branch: String,
+    agents: Vec<&'static str>,
+}
+
+impl Source {
+    fn collect(workspace: &Entity<Workspace>, cx: &App) -> Option<Self> {
+        let project = workspace.read(cx).project().read(cx);
+        let repository = source_repository(project, cx).ok()?;
+        let repository = repository.read(cx);
+        let servers = project.agent_server_store().read(cx);
+        let agents = PROVIDERS
+            .into_iter()
+            .filter_map(|(provider, name)| {
+                installed_provider(servers.external_agents(), provider, name).map(|_| name)
+            })
+            .collect();
+        Some(Self {
+            owner: workspace.downgrade(),
+            root: repository.work_directory_abs_path.to_path_buf(),
+            branch: repository.branch.as_ref()?.name().to_string(),
+            agents,
+        })
+    }
+
+    async fn capture(&self, cx: &mut AsyncWindowContext) -> Result<Destination> {
+        let binary = cx
+            .update(|window, cx| {
+                ensure!(
+                    checked_root(&self.owner, window, cx)? == self.root,
+                    "Repository changed"
+                );
+                ensure!(
+                    !self.agents.is_empty(),
+                    "Install an agent for {} in Workbench",
+                    self.root.display()
+                );
+                let (_, workspace) = owner_in_window(&self.owner, window, cx)?;
+                let repository = source_repository(workspace.read(cx).project().read(cx), cx)?;
+                anyhow::Ok(repository.read(cx).git_binary_path(cx))
+            })??
+            .await
+            .unwrap_or_else(|| "git".into());
+        let root = self.root.clone();
+        let target = cx
+            .background_spawn(async move { Target::capture(binary, root) })
+            .await?;
+        ensure!(
+            target.branch == self.branch,
+            "Branch changed. Generate a new plan."
+        );
+        Ok(Destination {
+            target,
+            agents: self.agents.clone(),
+        })
+    }
+}
+
+fn repo_name(root: &Path) -> String {
+    root.file_name()
+        .unwrap_or(root.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn conversation_button(
+    id: String,
+    label: &'static str,
+    color: Color,
+    owner: WeakEntity<Workspace>,
+    view: &Entity<ConversationView>,
+) -> Button {
+    let conversation = view.downgrade();
+    Button::new(id, label)
+        .label_size(LabelSize::Small)
+        .color(color)
+        .tooltip(Tooltip::text("Open the agent conversation"))
+        .on_click(move |_, window, cx| {
+            visit_conversation(&owner, &conversation, false, window, cx).notify_app_err(cx);
+        })
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Page {
+    Latest,
+    New,
+    Plan(Uuid),
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Operation {
+    Generate,
+    Start,
+}
+
+pub(super) struct AgentPlan {
+    focus: FocusHandle,
+    requirement: Entity<Editor>,
+    repositories: Option<Vec<PathBuf>>,
+    planner: Option<&'static str>,
+    retries: u8,
+    conversation: Option<(WeakEntity<Workspace>, Entity<ConversationView>)>,
+    proposal: Vec<Record>,
+    busy: Option<Operation>,
+    job: Option<Task<()>>,
+    error: Option<String>,
+    page: Page,
+    observers: HashMap<EntityId, Subscription>,
+}
+
+impl AgentPlan {
+    pub(super) fn open_here(plan: Option<Uuid>, window: &mut Window, cx: &mut App) {
+        if let Some(projects) = window.root::<MultiWorkspace>().flatten() {
+            let workspace = projects.read(cx).workspace().clone();
+            workspace.update(cx, |workspace, cx| {
+                Self::open(workspace, window, cx);
+                if let Some(id) = plan
+                    && let Some(planner) = workspace.item_of_type::<Self>(cx)
+                {
+                    planner.update(cx, |planner, cx| {
+                        planner.page = Page::Plan(id);
+                        cx.notify();
+                    });
+                }
+            });
+        }
+    }
+
+    pub(super) fn open(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let existing = workspace.items_of_type::<Self>(cx).next();
+        if let Some(view) = existing {
+            workspace.activate_item(&view, true, true, window, cx);
+            return;
+        }
+        let view = cx.new(|cx| Self {
+            focus: cx.focus_handle(),
+            requirement: input("Describe what you want to build, including any constraints or acceptance criteria…", 8, window, cx),
+            repositories: None,
+            planner: None,
+            retries: 0,
+            conversation: None,
+            proposal: Vec::new(),
+            job: None,
+            busy: None,
+            error: None,
+            page: Page::Latest,
+            observers: HashMap::default(),
+        });
+        workspace.add_item_to_center(Box::new(view), window, cx);
+    }
+
+    fn tasks(
+        &mut self,
+        projects: &Entity<MultiWorkspace>,
+        cx: &mut Context<Self>,
+    ) -> HashMap<Uuid, Entity<AgentTask>> {
+        let mut previous = std::mem::take(&mut self.observers);
+        let mut observe = |id, subscribe: &mut dyn FnMut() -> Subscription| {
+            self.observers
+                .insert(id, previous.remove(&id).unwrap_or_else(subscribe));
+        };
+        let mut tasks = HashMap::default();
+        observe(projects.entity_id(), &mut || {
+            cx.observe(projects, |_, _, cx| cx.notify())
+        });
+        let workspaces = projects.read(cx).workspaces().cloned().collect::<Vec<_>>();
+        for workspace in workspaces {
+            let project = workspace.read(cx).project().read(cx);
+            let store = project.git_store().clone();
+            let agents = project.agent_server_store().clone();
+            observe(store.entity_id(), &mut || {
+                cx.subscribe(&store, |_, _, _: &GitStoreEvent, cx| cx.notify())
+            });
+            observe(agents.entity_id(), &mut || {
+                cx.observe(&agents, |_, _, cx| cx.notify())
+            });
+            if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
+                observe(panel.entity_id(), &mut || {
+                    cx.subscribe(&panel, |_, _, _: &AgentPanelEvent, cx| cx.notify())
+                });
+                for task in panel.read(cx).relay_tasks.clone() {
+                    if let Some(id) = task
+                        .read(cx)
+                        .record()
+                        .filter(|record| record.plan.is_some())
+                        .map(|record| record.id)
+                    {
+                        observe(task.entity_id(), &mut || {
+                            cx.observe(&task, |_, _, cx| cx.notify())
+                        });
+                        tasks.insert(id, task);
+                    }
+                }
+            }
+        }
+        tasks
+    }
+
+    fn lock(&self, locked: bool, cx: &mut App) {
+        self.requirement
+            .update(cx, |editor, _| editor.set_read_only(locked));
+    }
+
+    fn edit(&mut self, cx: &mut Context<Self>) {
+        self.proposal.clear();
+        self.error = None;
+        self.lock(false, cx);
+        cx.notify();
+    }
+
+    fn generate(
+        &mut self,
+        sources: Vec<Source>,
+        planner: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() || !self.proposal.is_empty() {
+            return;
+        }
+        let requirement = self.requirement.read(cx).text(cx).trim().to_owned();
+        self.repositories = Some(sources.iter().map(|source| source.root.clone()).collect());
+        self.planner = Some(planner);
+        self.page = Page::New;
+        self.busy = Some(Operation::Generate);
+        self.error = None;
+        self.conversation = None;
+        self.lock(true, cx);
+        self.job = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = Self::request_plan(&this, sources, requirement, planner, cx).await;
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(records) => this.proposal = records,
+                    Err(error) => {
+                        this.error = Some(format!("{error:#}"));
+                        this.lock(false, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    async fn request_plan(
+        this: &WeakEntity<Self>,
+        sources: Vec<Source>,
+        requirement: String,
+        planner: &'static str,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<Vec<Record>> {
+        let first = sources.first().context("Select a repository")?;
+        let (provider, _) = PROVIDERS
+            .into_iter()
+            .find(|(_, name)| *name == planner && first.agents.contains(name))
+            .context("Select an installed planning agent")?;
+        let mut destinations = Vec::new();
+        for source in &sources {
+            destinations.push(source.capture(cx).await?);
+        }
+        let prompt = task_plan::prompt(&requirement, &destinations)?;
+        let workspace = create_isolated_workspace(first.owner.clone(), "planner", cx).await?;
+        let owner = workspace.downgrade();
+        let root = cx.update(|window, cx| checked_root(&owner, window, cx))??;
+        let target = destinations
+            .first()
+            .context("Missing planner repository")?
+            .target
+            .clone();
+        let checkout = root.clone();
+        cx.background_spawn(async move {
+            let worker = super::task_merge::Worker {
+                name: "Planner".into(),
+                root: checkout,
+            };
+            ensure!(
+                target.verify_worker(&worker)? == target.base,
+                "Planner checkout changed"
+            );
+            anyhow::Ok(())
+        })
+        .await?;
+        let (sender, receiver) = async_channel::bounded(1);
+        let (view, _watch) = this.update_in(cx, |this, window, cx| {
+            let agent = adapter(&owner, (provider, planner), window, cx)?;
+            let panel = workspace
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .context("Agent panel unavailable")?;
+            let view = panel
+                .update(cx, |panel, cx| {
+                    let id = panel.create_thread_with_options(
+                        CreateThreadOptions {
+                            title: Some(
+                                format!("Plan · {}", truncate_and_trailoff(&requirement, 50))
+                                    .into(),
+                            ),
+                            agent: Some(agent.into()),
+                            work_dirs: Some(PathList::new(&[root])),
+                            initial_content: Some(AgentInitialContent::ContentBlock {
+                                blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
+                                    prompt,
+                                ))],
+                                auto_submit: true,
+                            }),
+                            ..Default::default()
+                        },
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                    cx.notify();
+                    panel.retained_threads().get(&id).cloned()
+                })
+                .context("Could not open a planning session")?;
+            let watch = cx.observe(&view, move |_, _, cx| {
+                if let Err(async_channel::TrySendError::Closed(())) = sender.try_send(()) {
+                    log::debug!("Planner stopped waiting");
+                }
+                cx.notify();
+            });
+            this.conversation = Some((owner, view.clone()));
+            cx.notify();
+            anyhow::Ok((view, watch))
+        })??;
+        loop {
+            let response = view.read_with(cx, |view, cx| match progress(view, cx) {
+                Progress::Failed => {
+                    anyhow::bail!("Planner failed. Open its conversation for details.")
+                }
+                Progress::Stopped => {
+                    anyhow::bail!("Planner stopped before returning a complete plan.")
+                }
+                Progress::Done => {
+                    let thread = view.root_thread(cx).context("Planner disconnected")?;
+                    Ok(Some(task_plan::reply(thread.read(cx))?))
+                }
+                _ => Ok(None),
+            })?;
+            if let Some(response) = response {
+                return task_plan::parse(&requirement, &destinations, &response);
+            }
+            receiver.recv().await?;
+        }
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.busy != Some(Operation::Generate) {
+            return;
+        }
+        self.job = None;
+        self.busy = None;
+        if let Some((_, view)) = &self.conversation {
+            view.update(cx, |view, cx| view.cancel_generation(cx));
+        }
+        self.lock(false, cx);
+        self.error = Some("Stopped waiting for the plan. No assignments dispatched.".into());
+        cx.notify();
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.proposal.is_empty() {
+            return;
+        }
+        let mut records = self.proposal.clone();
+        for record in &mut records {
+            record.retry_limit = self.retries;
+        }
+        self.error = None;
+        self.busy = Some(Operation::Start);
+        self.job = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = Self::dispatch(records, cx).await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(id) => {
+                        this.edit(cx);
+                        this.conversation = None;
+                        this.repositories = None;
+                        this.retries = 0;
+                        this.page = Page::Plan(id);
+                        this.requirement
+                            .update(cx, |editor, cx| editor.set_text("", window, cx));
+                    }
+                    Err(error) => this.error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    async fn dispatch(records: Vec<Record>, cx: &mut AsyncWindowContext) -> Result<Uuid> {
+        let id = records.first().context("Empty plan")?.id;
+        let owners = cx.update(|window, cx| {
+            let projects = window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .context("Project window closed")?;
+            let mut owners = HashMap::default();
+            for record in &records {
+                let source = projects
+                    .read(cx)
+                    .workspaces()
+                    .find_map(|workspace| {
+                        let source = Source::collect(workspace, cx)?;
+                        (source.root == record.target.root).then_some(source)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "Reopen {} and check project trust",
+                            record.target.root.display()
+                        )
+                    })?;
+                checked_root(&source.owner, window, cx)?;
+                for role in &record.roles {
+                    adapter(&source.owner, role.provider()?, window, cx)?;
+                }
+                let panel = source
+                    .owner
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+                    .context("Enable the Agent Panel first")?;
+                owners.insert(record.id, (source.owner, panel));
+            }
+            anyhow::Ok(owners)
+        })??;
+        let saved = cx
+            .background_spawn(async move {
+                let mut verified = HashSet::default();
+                for record in &records {
+                    if verified.insert(&record.target.root) {
+                        record.target.verify()?;
+                    }
+                }
+                TaskStore::local().publish(records)
+            })
+            .await?;
+        cx.update(|window, cx| {
+            for (record, lease) in saved {
+                let (owner, panel) = owners.get(&record.id).context("Missing task owner")?;
+                AgentTask::start_planned(owner.clone(), panel, record, lease, window, cx);
+            }
+            anyhow::Ok(id)
+        })?
+    }
+
+    fn render_composer(&self, projects: &MultiWorkspace, cx: &Context<Self>) -> AnyElement {
+        let mut sources = projects
+            .workspaces()
+            .filter_map(|owner| Source::collect(owner, cx))
+            .collect::<Vec<_>>();
+        let active = projects.workspace().downgrade();
+        sources.sort_by_key(|source| source.owner != active);
+        let mut roots = HashSet::default();
+        sources.retain(|source| roots.insert(source.root.clone()));
+        let selection = self.repositories.clone().unwrap_or_else(|| {
+            sources
+                .first()
+                .filter(|source| source.owner == active)
+                .map(|source| vec![source.root.clone()])
+                .unwrap_or_default()
+        });
+        let chosen = selection
+            .iter()
+            .filter_map(|root| sources.iter().find(|source| source.root == *root).cloned())
+            .collect::<Vec<_>>();
+        let candidates = chosen
+            .first()
+            .map(|source| source.agents.as_slice())
+            .unwrap_or_default();
+        let planner = self
+            .planner
+            .filter(|name| candidates.contains(name))
+            .or_else(|| candidates.first().copied());
+        let locked = self.busy.is_some() || !self.proposal.is_empty();
+        let unavailable = chosen.iter().find(|source| source.agents.is_empty());
+        let problem = if sources.is_empty() {
+            Some("Open a trusted local Git repository on a branch in Workbench.".to_owned())
+        } else if chosen.len() != selection.len() {
+            Some("A selected project was closed or changed. Reset the repository selection.".into())
+        } else if chosen.is_empty() {
+            Some("Select at least one repository.".into())
+        } else {
+            unavailable.map(|source| {
+                format!(
+                    "Install Codex, Claude Code or Antigravity for {} in Workbench.",
+                    repo_name(&source.root)
+                )
+            })
+        };
+        let repositories = h_flex()
+            .gap_1()
+            .flex_wrap()
+            .children(sources.iter().map(|source| {
+                let root = source.root.clone();
+                let selected = selection.contains(&root);
+                let mut next = selection.clone();
+                if selected {
+                    next.retain(|path| path != &root);
+                } else {
+                    next.push(root.clone());
+                }
+                let name = repo_name(&root);
+                let caption = if selection.first() == Some(&root) {
+                    format!("Primary · {name}")
+                } else {
+                    name
+                };
+                Button::new(format!("repo-{}", source.owner.entity_id()), caption)
+                    .toggle_state(selected)
+                    .disabled(locked)
+                    .tooltip(Tooltip::text(format!(
+                        "{} · {} · {}",
+                        root.display(),
+                        source.branch,
+                        source.agents.join(", ")
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.repositories = Some(next.clone());
+                        this.error = None;
+                        cx.notify();
+                    }))
+            }));
+        let options = h_flex()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                Label::new("Plan with")
+                    .color(Color::Muted)
+                    .size(LabelSize::Small),
+            )
+            .children(candidates.iter().copied().map(|name| {
+                Button::new(format!("planner-{name}"), name)
+                    .disabled(locked)
+                    .toggle_state(planner == Some(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.planner = Some(name);
+                        cx.notify();
+                    }))
+            }));
+        let mut actions = h_flex().flex_wrap().gap_2();
+        if let Some((owner, view)) = &self.conversation {
+            let status = view.read(cx).status(cx);
+            let (label, color) = status.label();
+            actions = actions.child(conversation_button(
+                "planner-thread".into(),
+                if status.needs_input() {
+                    label
+                } else {
+                    "Open planner chat"
+                },
+                color,
+                owner.clone(),
+                view,
+            ));
+        }
+        if self.busy == Some(Operation::Generate) {
+            let label = self
+                .conversation
+                .as_ref()
+                .map(|(_, view)| view.read(cx).status(cx).label().0)
+                .unwrap_or("Preparing worktree…");
+            actions = actions
+                .child(Label::new(format!("Planning · {label}")).color(Color::Accent))
+                .child(
+                    Button::new("stop-planning", "Stop")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                );
+        } else if self.proposal.is_empty() {
+            let enabled = problem.is_none() && planner.is_some();
+            actions = actions.child(
+                div().debug_selector(|| "plan-generate".into()).child(
+                    Button::new("plan-generate", "Generate plan")
+                        .style(ButtonStyle::Filled)
+                        .color(Color::Accent)
+                        .disabled(!enabled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(planner) = planner {
+                                this.generate(chosen.clone(), planner, window, cx);
+                            }
+                        })),
+                ),
+            );
+        } else {
+            actions = actions.child(
+                Button::new("edit-requirement", "Change requirement")
+                    .disabled(self.busy.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.edit(cx))),
+            );
+        }
+        let mut body = v_flex().gap_2()
+            .child(Label::new("Requirement").color(Color::Accent))
+            .child(AgentTask::field(&self.requirement, cx))
+            .child(repositories)
+            .child(options)
+            .when_some(problem, |body, problem| body.child(h_flex().flex_wrap().gap_2()
+                .child(Label::new(problem).size(LabelSize::Small).color(Color::Warning))
+                .child(Button::new("reset-projects", "Reset selection").disabled(locked)
+                    .on_click(cx.listener(|this, _, _, cx| { this.repositories = None; cx.notify(); })))))
+            .when(self.proposal.is_empty(), |body| body.child(Label::new(
+                "The planner gets your requirement, selected repository names, branches and agent names. It works in a separate checkout of the primary repo. Review the plan before starting workers."
+            ).color(Color::Muted).size(LabelSize::Small)))
+            .child(actions)
+            .when_some(self.error.as_ref(), |body, error| body.child(Label::new(error.clone()).color(Color::Error)));
+        if let Some(plan) = self
+            .proposal
+            .first()
+            .and_then(|record| record.plan.as_ref())
+        {
+            let count = self
+                .proposal
+                .iter()
+                .map(|task| task.roles.len())
+                .sum::<usize>();
+            let busy = self.busy.is_some();
+            body = body.child(Label::new(format!("Review plan  ·  {} tasks  ·  {count} assignments", plan.steps.len())).color(Color::Accent))
+                .children(self.proposal.iter().enumerate().map(|(index, record)| {
+                    Self::render_step(index, plan, record, None, cx)
+                }))
+                .child(h_flex().gap_1().flex_wrap()
+                    .child(Label::new("Automatic retries per agent").size(LabelSize::Small))
+                    .children([0,1,2].into_iter().map(|limit| {
+                        Button::new(format!("plan-retries-{limit}"), if limit == 0 { "Off".into() } else { limit.to_string() })
+                            .disabled(busy).toggle_state(self.retries == limit)
+                            .on_click(cx.listener(move |this, _, _, cx| { this.retries = limit; cx.notify(); }))
+                    })))
+                .child(Label::new("Each worker gets its task title, assignment and merged prerequisite references. Waiting tasks start after all required merges. Agent usage may incur charges.")
+                    .size(LabelSize::Small).color(Color::Muted))
+                .child(h_flex().child(div().debug_selector(|| "plan-start".into()).child(
+                    Button::new("plan-start", if busy { "Saving plan…" } else { "Start plan" })
+                        .disabled(busy).style(ButtonStyle::Filled).color(Color::Accent)
+                        .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))))));
+        }
+        body.into_any_element()
+    }
+
+    fn render_step(
+        index: usize,
+        plan: &Plan,
+        record: &Record,
+        task: Option<&Entity<AgentTask>>,
+        cx: &App,
+    ) -> AnyElement {
+        let id = record.id;
+        let dependencies = record
+            .dependencies
+            .iter()
+            .filter_map(|parent| {
+                plan.steps
+                    .iter()
+                    .position(|step| step.id == parent.id)
+                    .map(|number| format!("#{}", number + 1))
+            })
+            .collect::<Vec<_>>();
+        let schedule = if dependencies.is_empty() {
+            "No prerequisites".to_owned()
+        } else {
+            format!("Depends on {}", dependencies.join(", "))
+        };
+        let target = format!(
+            "{} / {}    ·    {schedule}",
+            repo_name(&record.target.root),
+            record.target.branch
+        );
+        let mut header = h_flex()
+            .gap_2()
+            .child(Label::new(format!("{:02}", index + 1)).color(Color::Accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new(record.goal.clone())),
+            );
+        if let Some(task) = task.cloned() {
+            header = header.child(
+                Button::new(format!("open-step-{id}"), "Open task")
+                    .label_size(LabelSize::Small)
+                    .on_click(move |_, window, cx| {
+                        if let Some(projects) = window.root::<MultiWorkspace>().flatten() {
+                            let active = projects.read(cx).workspace().clone();
+                            active.update(cx, |workspace, cx| {
+                                AgentTask::show(workspace, task.clone(), window, cx)
+                            });
+                        }
+                    }),
+            );
+        }
+        let status = task.map(|task| task.read(cx).status(cx));
+        let assignments = record.roles.iter().enumerate().map(|(role_index, role)| {
+            let name = role.provider().map(|(_, name)| name).unwrap_or("Unknown");
+            let mut row = h_flex()
+                .gap_2()
+                .child(Label::new(name).color(Color::Accent).size(LabelSize::Small));
+            if let Some(task) = task {
+                let view = task.read(cx).role_view(role_index);
+                if role.attempts > 0 {
+                    row = row.child(
+                        Label::new(format!("Attempt {}", role.attempts))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    );
+                }
+                if let Some((owner, view)) = view {
+                    let status = view.read(cx).status(cx);
+                    let (label, color) = match (status, role.progress) {
+                        (ConversationStatus::Idle, Progress::Done) => ("Done", Color::Success),
+                        (ConversationStatus::Idle, Progress::Stopped) => {
+                            ("Stopped", Color::Warning)
+                        }
+                        _ => status.label(),
+                    };
+                    row = row.child(conversation_button(
+                        format!("plan-role-{id}-{role_index}"),
+                        label,
+                        color,
+                        owner,
+                        &view,
+                    ));
+                } else {
+                    let (label, color) = match role.progress {
+                        Progress::Done => ("Done", Color::Success),
+                        Progress::Running if task.read(cx).can_resume() => {
+                            ("Interrupted", Color::Warning)
+                        }
+                        Progress::Running => ("Starting…", Color::Accent),
+                        Progress::Failed => ("Failed", Color::Error),
+                        Progress::Stopped => ("Stopped", Color::Warning),
+                        Progress::Pending => ("Queued", Color::Muted),
+                    };
+                    row = row.child(Label::new(label).color(color).size(LabelSize::Small));
+                }
+            }
+            let text = Label::new(role.instructions.clone()).size(LabelSize::Small);
+            if task.is_some() {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .id(format!("brief-{id}-{role_index}"))
+                        .tooltip(Tooltip::text(role.instructions.clone()))
+                        .child(text.truncate()),
+                )
+                .into_any_element()
+            } else {
+                v_flex().gap_0p5().child(row).child(text).into_any_element()
+            }
+        });
+        v_flex()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border_variant)
+            .bg(cx.theme().colors().panel_background)
+            .child(header)
+            .child(
+                div()
+                    .id(format!("target-{id}"))
+                    .tooltip(Tooltip::text(record.target.root.display().to_string()))
+                    .child(
+                        Label::new(target)
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    ),
+            )
+            .when_some(status, |card, (label, color)| {
+                card.child(Label::new(label).color(color))
+            })
+            .children(assignments)
+            .into_any_element()
+    }
+
+    fn meter(id: &'static str, label: &str, done: usize, total: usize, cx: &App) -> AnyElement {
+        let background = cx.theme().colors().border_variant;
+        let (fill, color) = if done == 0 {
+            (background, Color::Muted)
+        } else if done == total {
+            (cx.theme().status().success, Color::Success)
+        } else {
+            (cx.theme().status().info, Color::Accent)
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(Label::new(format!("{done}/{total} {label}")).color(color))
+            .child(
+                ProgressBar::new(id, done as f32, total as f32, cx)
+                    .bg_color(background)
+                    .fg_color(fill),
+            )
+            .into_any_element()
+    }
+
+    fn render_progress(
+        plan: &Plan,
+        tasks: &HashMap<Uuid, Entity<AgentTask>>,
+        cx: &App,
+    ) -> AnyElement {
+        let mut assignments = 0;
+        let mut finished = 0;
+        let mut merged = 0;
+        let mut resume = Vec::new();
+        let mut cards = Vec::new();
+        let mut missing = 0;
+        for (index, step) in plan.steps.iter().enumerate() {
+            if let Some(task) = tasks.get(&step.id)
+                && let Some(record) = task.read(cx).record()
+                && record.plan.as_ref() == Some(plan)
+            {
+                assignments += record.roles.len();
+                finished += record
+                    .roles
+                    .iter()
+                    .filter(|role| role.progress == Progress::Done)
+                    .count();
+                merged += usize::from(record.merged.is_some());
+                if task.read(cx).can_resume() {
+                    resume.push(task.downgrade());
+                }
+                cards.push(Self::render_step(index, plan, record, Some(task), cx));
+            } else {
+                missing += 1;
+                let path = step.root.clone();
+                cards.push(
+                    v_flex()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().colors().border)
+                        .child(Label::new(format!(
+                            "{:02}  {} · {}",
+                            index + 1,
+                            step.title,
+                            path.display()
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(Label::new("Task unavailable").color(Color::Warning))
+                                .child(
+                                    Button::new(format!("reopen-{}", step.id), "Open repository")
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(projects) =
+                                                window.root::<MultiWorkspace>().flatten()
+                                            {
+                                                let owner =
+                                                    projects.read(cx).workspace().downgrade();
+                                                let projects = projects.downgrade();
+                                                let path = path.clone();
+                                                window
+                                                    .spawn(cx, async move |cx| {
+                                                        add_repository(&projects, path, cx).await
+                                                    })
+                                                    .detach_and_notify_err(owner, window, cx);
+                                            }
+                                        }),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        let total = plan.steps.len();
+        v_flex().gap_2().child(Label::new(plan.requirement.clone()))
+            .child(h_flex().flex_wrap().gap_3()
+                .when(missing == 0, |row| row
+                    .child(Self::meter("assignments-done", "assignments done", finished, assignments, cx))
+                    .child(Self::meter("plan-merged", "tasks merged", merged, total, cx)))
+                .when(missing > 0, |row| row.child(Label::new(format!("{} of {total} tasks loaded. Open missing repositories to see full progress.", total - missing)).color(Color::Warning)))
+                .when(!resume.is_empty() && missing == 0, |row| {
+                    row.child(Button::new("resume-plan", format!("Resume plan ({})", resume.len()))
+                        .style(ButtonStyle::Filled)
+                        .tooltip(Tooltip::text("Continue all paused and interrupted tasks. New sessions may incur charges. Failed or stopped agents require Retry."))
+                        .on_click(move |_, window, cx| {
+                            for task in &resume {
+                                task.update(cx, |task, cx| task.resume(window, cx)).notify_app_err(cx);
+                            }
+                        }))
+                }))
+            .when(merged < total, |body| body.child(Label::new("Open a task to check conflicts, run tests and confirm its local merge. Select an agent's status to review requests.")
+                .color(Color::Muted).size(LabelSize::Small)))
+            .children(cards).into_any_element()
+    }
+}
+
+impl EventEmitter<ItemEvent> for AgentPlan {}
+
+impl Focusable for AgentPlan {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Item for AgentPlan {
+    type Event = ItemEvent;
+    fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+        "Task Planner".into()
+    }
+    fn show_toolbar(&self) -> bool {
+        false
+    }
+    fn to_item_events(event: &Self::Event, emit: &mut dyn FnMut(ItemEvent)) {
+        emit(*event);
+    }
+}
+
+impl Render for AgentPlan {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(projects) = window.root::<MultiWorkspace>().flatten() else {
+            return div()
+                .child("Open a project to plan a task")
+                .into_any_element();
+        };
+        let tasks = self.tasks(&projects, cx);
+        let mut plans = HashMap::default();
+        for task in tasks.values() {
+            if let Some(record) = task.read(cx).record()
+                && let Some(plan) = &record.plan
+                && let Some(id) = plan.id()
+            {
+                plans
+                    .entry(id)
+                    .or_insert_with(|| (record.created, plan.clone()));
+            }
+        }
+        let mut plans = plans.into_iter().collect::<Vec<_>>();
+        plans.sort_by_key(|(id, (created, _))| std::cmp::Reverse((*created, *id)));
+        if self.page == Page::Latest {
+            self.page = plans
+                .first()
+                .map(|(id, _)| Page::Plan(*id))
+                .unwrap_or(Page::New);
+        }
+        let active = projects.read(cx).workspace().downgrade();
+        let header = h_flex()
+            .gap_2()
+            .p_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(Label::new("Task Planner").color(Color::Accent))
+            .child(div().flex_1())
+            .child(
+                Button::new(
+                    "plan-new",
+                    if self.proposal.is_empty() {
+                        "New plan"
+                    } else {
+                        "Draft plan"
+                    },
+                )
+                .toggle_state(self.page == Page::New)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.page = Page::New;
+                    cx.notify();
+                })),
+            )
+            .child(
+                Button::new("plan-workbench", "Workbench").on_click(move |_, window, cx| {
+                    active
+                        .update(cx, |workspace, cx| {
+                            AgentWorkbench::open(workspace, Some(false), window, cx)
+                        })
+                        .notify_app_err(cx);
+                }),
+            );
+        let history = h_flex()
+            .flex_wrap()
+            .gap_1()
+            .children(plans.iter().map(|(id, (_, plan))| {
+                let id = *id;
+                let title =
+                    truncate_and_trailoff(plan.requirement.lines().next().unwrap_or_default(), 34);
+                Button::new(format!("select-plan-{id}"), title.to_string())
+                    .label_size(LabelSize::Small)
+                    .toggle_state(self.page == Page::Plan(id))
+                    .tooltip(Tooltip::text(plan.requirement.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.page = Page::Plan(id);
+                        cx.notify();
+                    }))
+            }));
+        let body = match self.page {
+            Page::Plan(id) => plans
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, (_, plan))| Self::render_progress(plan, &tasks, cx))
+                .unwrap_or_else(|| {
+                    Label::new("Reopen one of this plan’s repositories to see progress.")
+                        .into_any_element()
+                }),
+            _ => self.render_composer(projects.read(cx), cx),
+        };
+        v_flex()
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(cx.theme().colors().editor_background)
+            .child(header)
+            .child(
+                v_flex()
+                    .id("plan-body")
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .gap_3()
+                    .when(!plans.is_empty(), |body| body.child(history))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent_panel::tests::{setup_visible_panel, setup_workspaces},
+        test_support::{active_session_id, open_thread_with_custom_connection, send_message},
+    };
+    use acp_thread::StubAgentConnection;
+    use agent_client_protocol::v1::schema as acp_v1;
+    use gpui::{Modifiers, TestAppContext, size};
+
+    #[gpui::test]
+    async fn planner_reads_only_the_latest_visible_assistant_reply(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new().with_agent_id("codex-acp".into());
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        for text in ["stale plan", r#"{"tasks":[]}"#] {
+            send_message(&panel, &mut cx);
+            let session = active_session_id(&panel, &cx);
+            cx.update(|_, cx| {
+                connection.send_update(
+                    session.clone(),
+                    acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                        "unrelated context".into(),
+                    )),
+                    cx,
+                );
+                for piece in [text, "\n"] {
+                    connection.send_update(
+                        session.clone(),
+                        acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                            piece.to_owned().into(),
+                        )),
+                        cx,
+                    );
+                }
+            });
+            connection.end_turn(session, acp_v1::StopReason::EndTurn);
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                let thread = panel.active_agent_thread(cx).expect("thread");
+                assert_eq!(
+                    task_plan::reply(thread.read(cx)).expect("reply").trim(),
+                    text
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn planner_keeps_draft_and_requires_a_trusted_git_repository(cx: &mut TestAppContext) {
+        let (_, workspace, mut cx) = setup_workspaces(cx).await;
+        cx.simulate_resize(size(px(1200.), px(850.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            AgentPlan::open(workspace, window, cx)
+        });
+        cx.run_until_parked();
+        let view = workspace.read_with(&cx, |workspace, cx| {
+            workspace.item_of_type::<AgentPlan>(cx).expect("planner")
+        });
+        view.update_in(&mut cx, |view, window, cx| {
+            view.requirement.update(cx, |field, cx| {
+                field.set_text("Implement export", window, cx)
+            });
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            AgentPlan::open(workspace, window, cx)
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("plan-generate").expect("generate plan");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, cx| {
+            assert_eq!(view.requirement.read(cx).text(cx), "Implement export");
+            assert!(view.busy.is_none() && view.conversation.is_none() && view.proposal.is_empty());
+        });
+        workspace.read_with(&cx, |workspace, cx| {
+            assert_eq!(workspace.items_of_type::<AgentPlan>(cx).count(), 1)
+        });
+    }
+}

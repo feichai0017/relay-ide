@@ -22,6 +22,7 @@ use workspace::{
 use super::{
     AgentPanel, AgentPanelEvent,
     agent_hub::{PROVIDERS, installed_provider, thread_summary},
+    agent_plan::AgentPlan,
     agent_task::AgentTask,
     session_diff::SessionDiff,
 };
@@ -860,6 +861,11 @@ impl Render for AgentWorkbench {
                         .color(Color::Muted)
                         .truncate(),
                 ),
+            )
+            .child(
+                Button::new("task-planner", "Task Planner")
+                    .color(Color::Accent)
+                    .on_click(|_, window, cx| AgentPlan::open_here(None, window, cx)),
             )
             .child(
                 Button::new("add-repository", "Add repository")
