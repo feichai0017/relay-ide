@@ -287,6 +287,8 @@ actions!(
         OpenAgentHub,
         /// Manage agent worktrees, review changes and handle requests across projects in this window.
         OpenAgentWorkbench,
+        /// Assign a shared task to agents and review, test and merge their combined changes.
+        OpenTaskCenter,
         /// Reviews the current agent session or one conversation turn.
         OpenSessionDiff,
         /// Toggles the menu to create new agent threads.

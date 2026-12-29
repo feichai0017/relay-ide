@@ -559,7 +559,11 @@ impl SessionDiff {
     }
 }
 
-fn preview_editor(text: String, window: &mut Window, cx: &mut Context<Editor>) -> Editor {
+pub(super) fn preview_editor(
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> Editor {
     struct Addition;
     struct Deletion;
     struct Header;

@@ -22,6 +22,7 @@ use workspace::{
 use super::{
     AgentPanel, AgentPanelEvent,
     agent_hub::{PROVIDERS, installed_provider, thread_summary},
+    agent_task::AgentTask,
     session_diff::SessionDiff,
 };
 use crate::{
@@ -115,7 +116,7 @@ impl ProjectRow {
     }
 }
 
-fn source_repository(project: &Project, cx: &App) -> Result<Entity<Repository>> {
+pub(super) fn source_repository(project: &Project, cx: &App) -> Result<Entity<Repository>> {
     ensure!(
         project.is_local(),
         "New agent worktrees require a local repository"
@@ -141,7 +142,7 @@ fn source_repository(project: &Project, cx: &App) -> Result<Entity<Repository>> 
     Ok(repository.clone())
 }
 
-fn owner_in_window(
+pub(super) fn owner_in_window(
     owner: &WeakEntity<Workspace>,
     window: &Window,
     cx: &App,
@@ -180,7 +181,7 @@ fn activate(
     Ok(workspace)
 }
 
-fn visit_conversation(
+pub(super) fn visit_conversation(
     owner: &WeakEntity<Workspace>,
     conversation: &WeakEntity<ConversationView>,
     inbox: bool,
@@ -214,7 +215,7 @@ fn visit_conversation(
     Ok(())
 }
 
-fn review(
+pub(super) fn review(
     owner: &WeakEntity<Workspace>,
     conversation: &WeakEntity<ConversationView>,
     label: SharedString,
@@ -282,7 +283,7 @@ async fn add_repository(
     Ok(())
 }
 
-async fn create_isolated_workspace(
+pub(super) async fn create_isolated_workspace(
     source: WeakEntity<Workspace>,
     provider: &'static str,
     cx: &mut AsyncWindowContext,
@@ -401,6 +402,12 @@ impl AgentWorkbench {
                 track(panel.entity_id(), &mut || {
                     cx.subscribe(&panel, |_, _, _: &AgentPanelEvent, cx| cx.notify())
                 });
+                let tasks = panel.read(cx).relay_tasks.clone();
+                for task in &tasks {
+                    track(task.entity_id(), &mut || {
+                        cx.observe(task, |_, _, cx| cx.notify())
+                    });
+                }
             }
             for (conversation, _) in &row.threads {
                 track(conversation.entity_id(), &mut || {
@@ -470,21 +477,38 @@ impl AgentWorkbench {
     fn render_launchers(&self, row: &ProjectRow, cx: &App) -> AnyElement {
         let workspace = row.workspace.read(cx);
         let project = workspace.project().read(cx);
-        let message = if let Some(label) = &workspace.active_worktree_creation().label {
-            Some(format!("Creating {label}…"))
-        } else {
-            source_repository(project, cx)
-                .err()
-                .map(|error| error.to_string())
-        };
-        if let Some(message) = message {
-            return Label::new(message)
+        let hint = |message: String| {
+            Label::new(message)
                 .color(Color::Muted)
                 .size(LabelSize::Small)
-                .into_any_element();
+                .into_any_element()
+        };
+        if let Some(label) = &workspace.active_worktree_creation().label {
+            return hint(format!("Creating {label}…"));
         }
+        let repository = match source_repository(project, cx) {
+            Ok(repository) => repository,
+            Err(error) => return hint(error.to_string()),
+        };
+        let has_branch = repository.read(cx).branch.is_some();
         let servers = project.agent_server_store().read(cx);
+        let owner = row.workspace.downgrade();
+        let id = row.workspace.entity_id();
         h_flex().flex_wrap().gap_1()
+            .child(
+                Button::new(format!("new-task-{id}"), "New task")
+                    .label_size(LabelSize::Small)
+                    .color(Color::Accent)
+                    .disabled(!has_branch)
+                    .when(!has_branch, |button| {
+                        button.tooltip(Tooltip::text("Select a local branch to receive the merged task"))
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(workspace) = activate(&owner, false, window, cx).notify_app_err(cx) {
+                            workspace.update(cx, |workspace, cx| AgentTask::open(workspace, true, window, cx));
+                        }
+                    }),
+            )
             .child(Label::new("New worktree").size(LabelSize::Small).color(Color::Muted))
             .children(PROVIDERS.map(|(provider, name)| {
                 let id = format!("worktree-{}-{provider}", row.workspace.entity_id());
@@ -713,7 +737,31 @@ impl AgentWorkbench {
                     .child(header)
                     .child(details)
                     .when(!inbox, |project| {
-                        project.child(self.render_launchers(row, cx))
+                        let tasks = row
+                            .workspace
+                            .read(cx)
+                            .panel::<AgentPanel>(cx)
+                            .map(|panel| panel.read(cx).relay_tasks.clone())
+                            .unwrap_or_default();
+                        project.child(self.render_launchers(row, cx)).children(
+                            tasks.into_iter().map(|task| {
+                                let owner = row.workspace.downgrade();
+                                Button::new(
+                                    format!("task-{}", task.entity_id()),
+                                    task.read(cx).summary(cx),
+                                )
+                                .label_size(LabelSize::Small)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(workspace) =
+                                        activate(&owner, false, window, cx).notify_app_err(cx)
+                                    {
+                                        workspace.update(cx, |workspace, cx| {
+                                            AgentTask::show(workspace, task.clone(), window, cx);
+                                        });
+                                    }
+                                })
+                            }),
+                        )
                     }),
             )
             .children(

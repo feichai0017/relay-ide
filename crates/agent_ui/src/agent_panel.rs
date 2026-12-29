@@ -1,6 +1,8 @@
 mod agent_hub;
+mod agent_task;
 mod agent_workbench;
 mod session_diff;
+mod task_merge;
 
 use std::{
     cell::Cell,
@@ -476,6 +478,9 @@ pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
+                .register_action(|workspace, _: &crate::OpenTaskCenter, window, cx| {
+                    agent_task::AgentTask::open(workspace, false, window, cx);
+                })
                 .register_action(|workspace, _: &crate::OpenAgentWorkbench, window, cx| {
                     agent_workbench::AgentWorkbench::open(workspace, None, window, cx);
                 })
@@ -1266,6 +1271,7 @@ pub struct AgentPanel {
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     hub_expanded: bool,
     hub_inbox_only: bool,
+    relay_tasks: Vec<Entity<agent_task::AgentTask>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
     #[cfg(test)]
@@ -1689,6 +1695,7 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             hub_expanded: true,
             hub_inbox_only: false,
+            relay_tasks: Vec::new(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
             #[cfg(test)]
