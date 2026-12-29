@@ -3910,6 +3910,13 @@ fn stop_reason_from_v1(reason: &acp_v1::StopReason) -> Option<acp_v2::StopReason
     })
 }
 
+pub struct SessionFileEdit {
+    pub entry_count: usize,
+    pub path: PathBuf,
+    pub before: Option<text::Rope>,
+    pub after: text::Rope,
+}
+
 pub struct AcpThread {
     session_info: AgentSessionInfo,
     parent_session_id: Option<acp_v2::SessionId>,
@@ -3919,6 +3926,7 @@ pub struct AcpThread {
     subagent_association: Option<subagents::SubagentAssociation>,
     provisional_title: Option<SharedString>,
     entries: Vec<AgentThreadEntry>,
+    file_edits: Vec<SessionFileEdit>,
     cursors: cursors::SessionCursors,
     last_rewind: Option<acp_v2::CursorId>,
     // Notices stay with the live session, but never enter conversation history or exports.
@@ -4289,6 +4297,7 @@ impl AcpThread {
             action_log,
             shared_buffers: Default::default(),
             entries: Default::default(),
+            file_edits: Vec::new(),
             cursors: Default::default(),
             last_rewind: None,
             notices: Vec::new(),
@@ -4466,6 +4475,10 @@ impl AcpThread {
 
     pub fn entries(&self) -> &[AgentThreadEntry] {
         &self.entries
+    }
+
+    pub fn file_edits(&self) -> &[SessionFileEdit] {
+        &self.file_edits
     }
 
     pub fn apply_cursor_update(&mut self, update: acp_v2::CursorUpdate, cx: &mut Context<Self>) {
@@ -6302,6 +6315,7 @@ impl AcpThread {
             })
             .collect::<Vec<_>>();
         self.entries.truncate(index);
+        self.file_edits.retain(|edit| edit.entry_count <= index);
         self.cursors.truncate(&self.entries);
         self.claimed_entry_count = self.claimed_entry_count.min(index);
         let images = self
@@ -8638,6 +8652,8 @@ impl AcpThread {
         content: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        let entry_count = self.entries.len();
+        let turn_id = self.turn_id;
         let project = self.project.clone();
         let action_log = self.action_log.clone();
         let should_update_agent_location = self.parent_session_id.is_none();
@@ -8683,26 +8699,51 @@ impl AcpThread {
                 });
             }
 
-            let format_on_save = cx.update(|cx| {
+            let (format_on_save, edit) = cx.update(|cx| {
                 action_log.update(cx, |action_log, cx| {
                     action_log.buffer_read(buffer.clone(), cx);
                 });
 
-                let format_on_save = buffer.update(cx, |buffer, cx| {
+                let result = buffer.update(cx, |buffer, cx| {
+                    // A shared read snapshot can predate edits from another agent or the user.
+                    let before = buffer
+                        .file()
+                        .is_some_and(|file| file.disk_state().exists())
+                        .then(|| buffer.as_rope().clone());
                     buffer.start_transaction();
                     buffer.edit(edits, None, cx);
-                    buffer.end_transaction_with_source(BufferEditSource::Agent, cx);
+                    let transaction =
+                        buffer.end_transaction_with_source(BufferEditSource::Agent, cx);
+                    let edit =
+                        (transaction.is_some() || before.is_none()).then(|| SessionFileEdit {
+                            entry_count,
+                            path,
+                            before,
+                            after: buffer.as_rope().clone(),
+                        });
 
                     let settings =
                         language::language_settings::LanguageSettings::for_buffer(buffer, cx);
 
-                    settings.format_on_save != FormatOnSave::Off
+                    (settings.format_on_save != FormatOnSave::Off, edit)
                 });
                 action_log.update(cx, |action_log, cx| {
                     action_log.buffer_edited(buffer.clone(), cx);
                 });
-                format_on_save
+                result
             });
+            if let Some(edit) = edit {
+                this.update(cx, |this, cx| {
+                    if this.turn_id == turn_id && entry_count <= this.entries.len() {
+                        let index = this
+                            .file_edits
+                            .partition_point(|record| record.entry_count <= entry_count);
+                        this.file_edits.insert(index, edit);
+                        cx.notify();
+                    }
+                })
+                .log_err();
+            }
 
             if format_on_save {
                 let format_task = project.update(cx, |project, cx| {

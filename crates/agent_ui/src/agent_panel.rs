@@ -1,4 +1,5 @@
 mod agent_hub;
+mod session_diff;
 
 use std::{
     cell::Cell,
@@ -557,6 +558,15 @@ pub fn init(cx: &mut App) {
                 })
                 .register_action(|workspace, _: &Follow, window, cx| {
                     workspace.follow(CollaboratorId::Agent, window, cx);
+                })
+                .register_action(|workspace, _: &crate::OpenSessionDiff, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx)
+                        && let Some(view) = panel.read(cx).active_conversation_view()
+                        && let Some(thread) = view.read(cx).root_thread(cx)
+                    {
+                        let agent = view.read(cx).agent_key().label();
+                        session_diff::SessionDiff::open(workspace, thread, agent, window, cx);
+                    }
                 })
                 .register_action(|workspace, _: &OpenAgentDiff, window, cx| {
                     let thread = workspace

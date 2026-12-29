@@ -285,6 +285,8 @@ actions!(
     [
         /// Opens the Agent Hub for the current project.
         OpenAgentHub,
+        /// Reviews the current agent session or one conversation turn.
+        OpenSessionDiff,
         /// Toggles the menu to create new agent threads.
         ToggleNewThreadMenu,
         /// Toggles the options menu for agent settings and preferences.

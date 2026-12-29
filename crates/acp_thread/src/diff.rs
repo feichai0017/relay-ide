@@ -358,6 +358,10 @@ impl Diff {
         Self::Pending(PendingDiff {
             multibuffer,
             base_text: Arc::from(buffer_text_snapshot.text().as_str()),
+            base_text_exists: buffer
+                .read(cx)
+                .file()
+                .is_none_or(|file| file.disk_state().exists()),
             _subscription: cx.observe(&buffer, |this, _, cx| {
                 if let Diff::Pending(diff) = this {
                     diff.update(cx);
@@ -388,6 +392,18 @@ impl Diff {
             Self::Pending(PendingDiff { base_text, .. }) => base_text,
             Self::Finalized(FinalizedDiff { base_text, .. }) => base_text,
         }
+    }
+
+    pub fn finalized_text(&self) -> Option<(Option<Arc<str>>, String)> {
+        let Self::Finalized(diff) = self else {
+            return None;
+        };
+        let before = diff.base_text_exists.then(|| diff.base_text.clone());
+        let after = match &diff.state {
+            FinalizedDiffState::Deferred(source) => source.new_text.clone(),
+            FinalizedDiffState::Resolved(resolved) => resolved.final_text.to_string(),
+        };
+        Some((before, after))
     }
 
     pub fn file_path(&self, cx: &App) -> Option<String> {
@@ -511,6 +527,7 @@ impl Diff {
 pub struct PendingDiff {
     multibuffer: Entity<MultiBuffer>,
     base_text: Arc<str>,
+    base_text_exists: bool,
     new_buffer: Entity<Buffer>,
     diff: Entity<BufferDiff>,
     revealed_ranges: Vec<Range<Anchor>>,
@@ -563,6 +580,7 @@ impl PendingDiff {
             .unwrap_or(MultiBuffer::DEFAULT_TITLE.into())
             .into();
         let replica_id = new_buffer.replica_id();
+        let final_text = new_buffer.as_rope().clone();
 
         // Replace the buffer in the multibuffer with the snapshot
         let buffer = cx.new(|cx| {
@@ -609,9 +627,10 @@ impl PendingDiff {
         FinalizedDiff {
             path,
             base_text: self.base_text.clone(),
-            base_text_exists: true,
+            base_text_exists: self.base_text_exists,
             state: FinalizedDiffState::Resolved(ResolvedFinalized {
                 new_buffer: self.new_buffer.clone(),
+                final_text,
                 multibuffer: self.multibuffer.clone(),
                 _update_diff: update_diff,
                 populated: Rc::new(Cell::new(true)),
@@ -694,6 +713,8 @@ struct DeferredSource {
 
 struct ResolvedFinalized {
     new_buffer: Entity<Buffer>,
+    // Streaming tools keep a live buffer for discarding interrupted edits. It can change in later turns.
+    final_text: text::Rope,
     multibuffer: Entity<MultiBuffer>,
     _update_diff: Task<Result<()>>,
     populated: Rc<Cell<bool>>,
@@ -803,6 +824,7 @@ fn build_finalized(
     });
 
     ResolvedFinalized {
+        final_text: new_buffer.read(cx).as_rope().clone(),
         new_buffer,
         multibuffer,
         _update_diff: task,
@@ -1199,6 +1221,10 @@ mod tests {
 
         buffer.update(cx, |buffer, cx| buffer.set_text("later", cx));
         cx.run_until_parked();
+        assert_eq!(
+            diff.read_with(cx, |diff, _| diff.finalized_text()),
+            Some((Some("hello!".into()), "HELLO!".into()))
+        );
         assert_eq!(
             multibuffer.read_with(cx, |multibuffer, cx| {
                 multibuffer

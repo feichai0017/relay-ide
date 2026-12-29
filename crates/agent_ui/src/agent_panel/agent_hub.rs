@@ -210,15 +210,13 @@ impl AgentPanel {
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .child(
-                                Label::new(agent_name)
-                                    .size(LabelSize::Small)
-                                    .color(if active {
-                                        Color::Accent
-                                    } else {
-                                        Color::Default
-                                    }),
-                            )
+                            .child(Label::new(agent_name.clone()).size(LabelSize::Small).color(
+                                if active {
+                                    Color::Accent
+                                } else {
+                                    Color::Default
+                                },
+                            ))
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Label::new(title)
@@ -236,6 +234,27 @@ impl AgentPanel {
                         this.activate_hub_thread(thread_id, window, cx);
                     })),
             )
+            .when_some(view.root_thread(cx), |row, thread| {
+                let workspace = self.workspace.clone();
+                row.child(
+                    Button::new(format!("hub-diff-{}", thread_id.to_key_string()), "Diff")
+                        .label_size(LabelSize::Small)
+                        .tooltip(Tooltip::text("Review changes by session or turn"))
+                        .on_click(move |_, window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    super::session_diff::SessionDiff::open(
+                                        workspace,
+                                        thread.clone(),
+                                        agent_name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .log_err();
+                        }),
+                )
+            })
             .when(status == ConversationStatus::Running, |row| {
                 row.child(
                     IconButton::new(
