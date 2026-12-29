@@ -43,8 +43,59 @@ impl ConversationStatus {
             Self::Question => ("Reply needed", Color::Warning),
             Self::Idle => ("Idle", Color::Success),
             Self::Unconfirmed => ("Unknown", Color::Muted),
+            Self::RegionBlocked => ("Region unsupported", Color::Error),
             Self::Error => ("Error", Color::Error),
         }
+    }
+}
+
+// Antigravity can send an API rejection as an ordinary assistant message
+// followed by EndTurn. Retrying the assignment or diagnosing code cannot fix it.
+fn region_rejection(provider: &str, reply: &str) -> bool {
+    (provider == "antigravity-acp" || provider.eq_ignore_ascii_case("Antigravity"))
+        && reply
+            .trim()
+            .trim_start_matches(['⚠', '\u{fe0f}'])
+            .trim_start()
+            .trim_end_matches('.')
+            == "FAILED_PRECONDITION (code 400): User location is not supported for the API use"
+}
+
+impl ConversationView {
+    pub(crate) fn region_blocked(&self, thread: &AcpThread) -> bool {
+        let provider = self.agent_key().id();
+        if provider.as_ref() != "antigravity-acp"
+            && !provider.as_ref().eq_ignore_ascii_case("Antigravity")
+        {
+            return false;
+        }
+        let Some(AgentThreadEntry::AssistantMessage(message)) =
+            thread.entries().iter().rev().find(|entry| {
+                matches!(
+                    entry,
+                    AgentThreadEntry::AssistantMessage(_)
+                        | AgentThreadEntry::UserMessage(_)
+                        | AgentThreadEntry::ToolCall(_)
+                )
+            })
+        else {
+            return false;
+        };
+        let mut reply = String::new();
+        for chunk in &message.chunks {
+            if let AssistantMessageChunk::Message { block, .. } = chunk {
+                for source in block.source_blocks() {
+                    let acp::ContentBlock::Text(text) = source else {
+                        return false;
+                    };
+                    if reply.len().saturating_add(text.text.len()) > 256 {
+                        return false;
+                    }
+                    reply.push_str(&text.text);
+                }
+            }
+        }
+        region_rejection(provider.as_ref(), &reply)
     }
 }
 
@@ -421,6 +472,57 @@ mod tests {
     use acp_thread::StubAgentConnection;
     use agent_client_protocol::v1::schema as acp_v1;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+
+    #[test]
+    fn relay_usage_handles_antigravity_rejection_without_matching_a_discussion() {
+        let reply =
+            "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        assert!(region_rejection("antigravity-acp", reply));
+        assert!(!region_rejection("codex-acp", reply));
+        assert!(!region_rejection(
+            "Antigravity",
+            &format!("The error was {reply}")
+        ));
+    }
+
+    #[gpui::test]
+    async fn relay_usage_stops_on_antigravity_rejection_even_with_end_turn(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new().with_agent_id("antigravity-acp".into());
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        let session = active_session_id(&panel, &cx);
+        let id = active_thread_id(&panel, &cx);
+        cx.update(|_, cx| {
+            for text in [
+                "⚠ FAILED_PRECONDITION (code 400): ",
+                "User location is not supported for the API use.",
+            ] {
+                connection.send_update(
+                    session.clone(),
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        text.into(),
+                    )),
+                    cx,
+                );
+            }
+        });
+        connection.end_turn(session, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            let view = panel
+                .conversation_view_for_id(&id, cx)
+                .expect("retained session")
+                .read(cx);
+            assert_eq!(view.status(cx), ConversationStatus::RegionBlocked);
+            assert_eq!(
+                super::super::agent_task::progress(view, cx),
+                super::super::task_store::Progress::Stopped
+            );
+        });
+    }
 
     #[test]
     fn prefers_registry_identity_over_display_name() {

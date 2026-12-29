@@ -36,6 +36,7 @@ use super::{
     task_merge::{Preview, Target, TestReport, Worker},
     task_plan,
     task_store::{Dependency, Lease, MAX_REPAIRS, Progress, Record, Role, TaskStore},
+    task_usage::{BudgetFields, Ledger, Run, Stage, Totals},
 };
 use crate::{
     AgentInitialContent, AgentThreadSource, ConversationView, conversation_view::ConversationStatus,
@@ -160,6 +161,7 @@ fn session_progress(
         {
             Progress::Stopped
         }
+        ConversationStatus::RegionBlocked => Progress::Stopped,
         ConversationStatus::Error => Progress::Failed,
         // Cancelling a legacy ACP turn locally produces Idle with no stop reason.
         ConversationStatus::Idle if submitted && !reported && reason.is_none() => Progress::Stopped,
@@ -472,6 +474,8 @@ pub(super) struct AgentTask {
     command: Entity<Editor>,
     dependencies: Vec<Dependency>,
     retry_limit: u8,
+    budget: BudgetFields,
+    budget_hold: Option<String>,
     automation: Option<Automation>,
     analysis: Option<(WeakEntity<Workspace>, Entity<ConversationView>)>,
     record: Option<Record>,
@@ -567,6 +571,8 @@ impl AgentTask {
             command,
             dependencies: Vec::new(),
             retry_limit: 0,
+            budget: BudgetFields::new(window, cx),
+            budget_hold: None,
             automation: None,
             analysis: None,
             record: None,
@@ -598,6 +604,7 @@ impl AgentTask {
         task.command.update(cx, |field, cx| {
             field.set_text(record.command.clone(), window, cx)
         });
+        task.budget.load(&record.usage.budget, window, cx);
         task.merged = record.merged.clone();
         task.record = Some(record);
         task.lock_fields(false, cx);
@@ -619,6 +626,7 @@ impl AgentTask {
         let command = self.command.read(cx).text(cx);
         let dependencies = self.dependencies.clone();
         let retry_limit = self.retry_limit;
+        let budget = self.budget.read(cx)?;
         if let Some(record) = &saved {
             ensure!(root == record.target.root, "Reopen the original target");
         } else {
@@ -643,6 +651,10 @@ impl AgentTask {
             } else {
                 Record {
                     command,
+                    usage: Ledger {
+                        budget,
+                        ..Ledger::default()
+                    },
                     retry_limit,
                     dependencies,
                     ..Record::new(Target::capture(binary, root)?, goal, roles)
@@ -677,11 +689,17 @@ impl AgentTask {
     ) {
         let source = self.source.clone();
         let (sender, receiver) = async_channel::bounded(1);
+        self.budget_hold = None;
         self.lease = Some(lease.clone());
         self.wake = Some(sender);
         self.scheduler = Some(cx.spawn_in(window, async move |this, cx| {
             if let Err(error) = Self::coordinate(&this, source, record, lease, receiver, cx).await {
                 this.update_in(cx, |this, window, cx| {
+                    if let Some(record) = &mut this.record
+                        && record.usage.budget.limited()
+                    {
+                        record.usage.cancel_active(cx);
+                    }
                     this.lease = None;
                     this.wake = None;
                     this.saving = false;
@@ -718,6 +736,7 @@ impl AgentTask {
             }
             cx.background_executor().timer(Duration::from_secs(2)).await;
         }
+        record.usage.mark();
         save(&lease, &record, cx).await?;
         this.update(cx, |this, cx| {
             this.record = Some(record.clone());
@@ -730,24 +749,63 @@ impl AgentTask {
             && record.adjustment.is_none()
             && record.roles.iter().all(|role| role.attempts == 0)
         {
-            Self::adapt(this, &mut record, &mut team, lease.store.clone(), cx).await?;
+            this.update(cx, |this, cx| {
+                this.record = Some(record.clone());
+                cx.notify();
+            })?;
+            let result = Self::adapt(this, &mut record, &mut team, lease.store.clone(), cx).await;
+            record.usage = this
+                .read_with(cx, |this, _| {
+                    this.record.as_ref().map(|record| record.usage.clone())
+                })?
+                .context("Missing usage")?;
             save(&lease, &record, cx).await?;
+            result?;
         }
         this.update(cx, |this, cx| {
             this.busy = None;
-            this.record = Some(record.clone());
-            for assignment in &team.assignments {
+            for view in record.usage.runs.iter().filter_map(Run::live_view) {
+                this.observe(&view, cx);
+            }
+            this.analysis = None;
+            for (index, (role, assignment)) in
+                record.roles.iter().zip(&team.assignments).enumerate()
+            {
                 if let Some(view) = assignment.view() {
+                    record.usage.attach(index, role.attempts, &view);
                     this.observe(&view, cx);
                 }
             }
+            this.record = Some(record.clone());
             this.team = Some(team);
             this.saving = false;
             this.lock_fields(false, cx);
             cx.notify();
         })?;
+        let mut peers = Totals::default();
+        let mut refreshed = None;
         loop {
-            let (next, launches, delay) = this.update(cx, |this, cx| this.step(cx))??;
+            if record.usage.budget.limited()
+                && record.plan.is_some()
+                && refreshed.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1))
+            {
+                let store = lease.store.clone();
+                let snapshot = record.clone();
+                peers = cx
+                    .background_spawn(async move { store.peers(&snapshot) })
+                    .await?;
+                refreshed = Some(Instant::now());
+            }
+            let Some((next, launches, delay)) = this.update(cx, |this, cx| {
+                if this.busy.is_some() {
+                    return Ok(None);
+                }
+                this.step(&peers, cx).map(Some)
+            })??
+            else {
+                wake.recv().await?;
+                continue;
+            };
             if next != record || !launches.is_empty() {
                 record = next;
                 let target = record.target.clone();
@@ -792,6 +850,7 @@ impl AgentTask {
                             window,
                             cx,
                         )?;
+                        this.usage_mut()?.attach(index, role.attempts, &view);
                         this.observe(&view, cx);
                         this.wake();
                     }
@@ -816,16 +875,41 @@ impl AgentTask {
         }
     }
 
-    fn step(&mut self, cx: &mut Context<Self>) -> Result<(Record, Vec<usize>, Option<Duration>)> {
+    fn step(
+        &mut self,
+        peers: &Totals,
+        cx: &mut Context<Self>,
+    ) -> Result<(Record, Vec<usize>, Option<Duration>)> {
         let record = self.record.as_mut().context("Missing task")?;
         let team = self.team.as_mut().context("Missing assignments")?;
         let mut launches = Vec::new();
         let mut delay: Option<Duration> = None;
-        if self.busy.is_some() {
-            return Ok((record.clone(), launches, delay));
-        }
-        let mut changed = false;
         let now = Instant::now();
+        let mut changed = record.usage.refresh(cx);
+        if record.usage.runs.iter().any(|run| !run.finished) {
+            delay = Some(Duration::from_secs(1));
+        }
+        let hold = record
+            .usage
+            .check(peers)
+            .err()
+            .map(|error| error.to_string());
+        if hold != self.budget_hold {
+            self.budget_hold = hold;
+            if self.budget_hold.is_some() {
+                self.automation = None;
+                for assignment in &mut team.assignments {
+                    assignment.retry_at = None;
+                    assignment.retry_requested = false;
+                }
+                self.command
+                    .update(cx, |command, _| command.set_read_only(false));
+            }
+            cx.notify();
+        }
+        if self.budget_hold.is_some() {
+            record.usage.cancel_active(cx);
+        }
         let command = self.command.read(cx).text(cx);
         if record.command != command {
             record.command = command;
@@ -842,7 +926,10 @@ impl AgentTask {
             let mut automatic = false;
             if let Some(view) = assignment.view() {
                 let view = view.read(cx);
-                role.progress = progress(view, cx);
+                role.progress =
+                    record
+                        .usage
+                        .attempt_progress(index, role.attempts, progress(view, cx));
                 if let Some(thread) = view.root_thread(cx) {
                     let session = thread.read(cx).session_id().to_string();
                     if role.session.as_ref() != Some(&session) {
@@ -850,7 +937,9 @@ impl AgentTask {
                         changed = true;
                     }
                 }
-                if !matches!(role.progress, Progress::Failed | Progress::Stopped) {
+                if self.budget_hold.is_some()
+                    || !matches!(role.progress, Progress::Failed | Progress::Stopped)
+                {
                     assignment.retry_requested = false;
                     assignment.retry_at = None;
                 } else if assignment.retry_requested {
@@ -868,6 +957,12 @@ impl AgentTask {
                     assignment.retry_at = None;
                 }
             } else if role.progress != Progress::Done {
+                if role.progress == Progress::Running {
+                    role.progress =
+                        record
+                            .usage
+                            .attempt_progress(index, role.attempts, Progress::Pending);
+                }
                 if (assignment.conversation.is_none() && role.progress.resumable())
                     || assignment.retry_requested
                 {
@@ -876,8 +971,20 @@ impl AgentTask {
                     role.progress = Progress::Stopped;
                 }
             }
+            if self.budget_hold.is_some() {
+                launch = false;
+                assignment.retry_at = None;
+                assignment.retry_requested = false;
+            }
             if launch {
                 role.start(automatic)?;
+                record.usage.runs.push(Run::new(
+                    &role.provider,
+                    Stage::Work {
+                        index,
+                        attempt: role.attempts,
+                    },
+                ));
                 launches.push(index);
             }
             changed |= before != role.progress || launch;
@@ -890,6 +997,7 @@ impl AgentTask {
             }
         }
         if changed {
+            record.usage.mark();
             self.saving = true;
             cx.notify();
         }
@@ -909,7 +1017,15 @@ impl AgentTask {
     }
 
     fn execute(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.merged.is_some() || self.saving {
+        if self.busy.is_some()
+            || self.merged.is_some()
+            || self.saving
+            || (self.budget_hold.is_some()
+                && matches!(
+                    operation,
+                    Operation::Authorize(_) | Operation::Diagnose | Operation::AutoMerge
+                ))
+        {
             return;
         }
         self.error = None;
@@ -1034,6 +1150,7 @@ impl AgentTask {
                 let commit = cx
                     .background_spawn(async move {
                         record.command = script.clone();
+                        record.usage.mark();
                         let goal = record.goal.clone();
                         let commit =
                             preview.merge_with_checkpoint(&goal, &report, &script, |commit| {
@@ -1042,6 +1159,7 @@ impl AgentTask {
                             })?;
                         record.merging = None;
                         record.merged = Some(commit.clone());
+                        record.usage.mark();
                         lease.save(&record).context(
                             "Merged locally. Resume after reopening to reconcile the task",
                         )?;
@@ -1054,6 +1172,7 @@ impl AgentTask {
     }
 
     fn lock_fields(&self, locked: bool, cx: &mut Context<Self>) {
+        self.budget.lock(locked, cx);
         for field in self.roles.iter().chain([&self.goal]) {
             field.update(cx, |editor, _| {
                 editor.set_read_only(locked || self.record.is_some())
@@ -1071,7 +1190,21 @@ impl AgentTask {
 
     fn finish(&mut self, result: Result<Outcome>, window: &mut Window, cx: &mut Context<Self>) {
         let operation = self.busy.take();
-        self.analysis = None;
+        if let Some(record) = &mut self.record
+            && record.usage.started.is_some()
+        {
+            record.usage.mark();
+            if let Some((_, view)) = &self.analysis
+                && let Some(run) = record.usage.runs.last_mut()
+                && !run.finished
+                && matches!(run.stage, Stage::Diagnose | Stage::Revise)
+            {
+                run.sample(Some(view.read(cx)), true, cx);
+            }
+        }
+        if let Some((_, view)) = self.analysis.take() {
+            self.observe(&view, cx);
+        }
         match result {
             Ok(Outcome::Registered(record, lease)) => {
                 if self.record.is_none()
@@ -1087,6 +1220,7 @@ impl AgentTask {
                         cx.notify();
                     });
                 }
+                self.budget.load(&record.usage.budget, window, cx);
                 self.merged = record.merged.clone();
                 self.command.update(cx, |field, cx| {
                     field.set_text(record.command.clone(), window, cx)
@@ -1158,6 +1292,14 @@ impl AgentTask {
         cx.notify();
     }
 
+    pub(super) fn planning_checkpoint(&self) -> Option<(Arc<Lease>, Record)> {
+        Some((self.lease.clone()?, self.record.clone()?))
+    }
+
+    pub(super) fn usage_mut(&mut self) -> Result<&mut Ledger> {
+        Ok(&mut self.record.as_mut().context("Missing active task")?.usage)
+    }
+
     pub(super) fn record(&self) -> Option<&Record> {
         self.record.as_ref()
     }
@@ -1211,6 +1353,9 @@ impl AgentTask {
         if let Some(commit) = &self.merged {
             return (format!("Merged · {commit:.10}"), Color::Success);
         }
+        if let Some(reason) = &self.budget_hold {
+            return (format!("Budget paused · {reason}"), Color::Warning);
+        }
         if let Some(error) = &self.error {
             return (error.clone(), Color::Error);
         }
@@ -1239,6 +1384,17 @@ impl AgentTask {
                 );
             }
             if role.progress == Progress::Stopped {
+                if assignment.view().is_some_and(|view| {
+                    view.read(cx).status(cx) == ConversationStatus::RegionBlocked
+                }) {
+                    return (
+                        format!(
+                            "{} · API unavailable in this region",
+                            assignment.worker.name
+                        ),
+                        Color::Error,
+                    );
+                }
                 return (
                     format!("{} · stopped", assignment.worker.name),
                     Color::Warning,
@@ -1410,6 +1566,7 @@ impl AgentTask {
                 })))
             .child(Label::new("Test command").color(Color::Accent))
             .child(Self::field(&self.command, cx))
+            .child(self.budget_controls(cx))
             .child(
                 Label::new(notice)
                     .size(LabelSize::Small)
@@ -1422,6 +1579,68 @@ impl AgentTask {
                         .child(dispatch),
                 ),
             )
+    }
+
+    fn apply_budget(&mut self, cx: &mut Context<Self>) {
+        if self.budget_hold.is_none() || self.busy.is_some() || self.saving {
+            return;
+        }
+        match self.budget.read(cx) {
+            Ok(budget) => {
+                if let Some(record) = &mut self.record {
+                    record.usage.budget = budget;
+                    self.error = None;
+                    self.budget.visible = false;
+                    self.wake();
+                }
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn budget_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let paused = self.budget_hold.is_some();
+        let label = if paused {
+            "Adjust budget"
+        } else {
+            "Budget & rates"
+        };
+        let notice = "Updates this task only. Plan tasks still count combined usage. Pending work can start immediately. Retry stopped agents and authorize automation separately.";
+        let toggle = Button::new("task-budget", label)
+            .toggle_state(self.budget.visible)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.budget.visible = !this.budget.visible;
+                cx.notify();
+            }));
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(toggle)
+                    .when(!self.budget.visible && !paused, |row| {
+                        row.child(self.budget.summary(cx))
+                    }),
+            )
+            .when(self.budget.visible, |body| {
+                body.child(self.budget.render(cx)).when(paused, |body| {
+                    body.child(
+                        Label::new(notice)
+                            .size(LabelSize::Small)
+                            .color(Color::Warning),
+                    )
+                    .child(
+                        Button::new("apply-budget", "Apply budget and continue")
+                            .disabled(self.busy.is_some() || self.saving)
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_budget(cx))),
+                    )
+                    .when_some(self.error.as_ref(), |body, error| {
+                        body.child(Label::new(error.clone()).color(Color::Error))
+                    })
+                })
+            })
     }
 
     pub(super) fn role_view(
@@ -1480,7 +1699,9 @@ impl AgentTask {
                 |row| {
                     row.child(
                         Button::new(format!("retry-{index}"), "Retry")
-                            .disabled(self.saving || self.busy.is_some())
+                            .disabled(
+                                self.saving || self.busy.is_some() || self.budget_hold.is_some(),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(assignment) = this
                                     .team
@@ -1655,24 +1876,29 @@ impl AgentTask {
                     .child(div().debug_selector(|| "task-check".into()).child(check))
                     .child(div().debug_selector(|| "task-test".into()).child(test))
                     .child(div().debug_selector(|| "task-merge".into()).child(merge))
-                    .when(self.automation.is_none() && self.merged.is_none(), |row| {
-                        row.children([Mode::Verify, Mode::Merge].into_iter().map(|mode| {
-                            Button::new(format!("auto-{}", mode.label()), mode.label())
-                                .disabled(
-                                    self.saving
-                                        || self.busy.is_some()
-                                        || record.roles.iter().any(|role| {
-                                            matches!(
-                                                role.progress,
-                                                Progress::Stopped | Progress::Failed
-                                            )
-                                        }),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.execute(Operation::Authorize(mode), window, cx)
-                                }))
-                        }))
-                    }),
+                    .when(
+                        self.automation.is_none()
+                            && self.merged.is_none()
+                            && self.budget_hold.is_none(),
+                        |row| {
+                            row.children([Mode::Verify, Mode::Merge].into_iter().map(|mode| {
+                                Button::new(format!("auto-{}", mode.label()), mode.label())
+                                    .disabled(
+                                        self.saving
+                                            || self.busy.is_some()
+                                            || record.roles.iter().any(|role| {
+                                                matches!(
+                                                    role.progress,
+                                                    Progress::Stopped | Progress::Failed
+                                                )
+                                            }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.execute(Operation::Authorize(mode), window, cx)
+                                    }))
+                            }))
+                        },
+                    ),
             )
             .when_some(unavailable, |body, error| {
                 body.child(
@@ -1788,13 +2014,17 @@ impl Render for AgentTask {
             .child(Label::new(status).color(color).truncate())
             .child(self.automation_controls(cx.entity().downgrade(), cx))
             .when_some(self.record.as_ref(), |body, record| {
-                let body =
-                    body.child(Self::decisions(record))
-                        .children(record.dependencies.iter().map(|item| {
-                            Label::new(format!("Requires  {}", item.label()))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                        }));
+                let body = body
+                    .child(record.usage.details())
+                    .when(self.budget_hold.is_some() && self.team.is_some(), |body| {
+                        body.child(self.budget_controls(cx))
+                    })
+                    .child(Self::decisions(record))
+                    .children(record.dependencies.iter().map(|item| {
+                        Label::new(format!("Requires  {}", item.label()))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                    }));
                 if let Some(team) = &self.team {
                     body.child(self.render_team(team, record, window, cx))
                 } else {
@@ -1857,6 +2087,15 @@ mod tests {
 
     #[test]
     fn interruptions_and_approval_requests_do_not_trigger_failure_retries() {
+        assert_eq!(
+            session_progress(
+                ConversationStatus::RegionBlocked,
+                Some(&acp::StopReason::EndTurn),
+                true,
+                false
+            ),
+            Progress::Stopped
+        );
         for status in [
             ConversationStatus::SignIn,
             ConversationStatus::Approval,

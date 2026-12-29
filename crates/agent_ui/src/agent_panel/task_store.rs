@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::{
     agent_hub::PROVIDERS,
     task_merge::{Target, Worker},
+    task_usage::{Ledger, Totals},
 };
 
 pub(super) const MAX_REPAIRS: usize = 2;
@@ -129,6 +130,8 @@ pub(super) struct Record {
     pub plan: Option<Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjustment: Option<String>,
+    #[serde(default, skip_serializing_if = "Ledger::is_empty")]
+    pub usage: Ledger,
     pub command: String,
     pub dependencies: Vec<Dependency>,
     pub roles: Vec<Role>,
@@ -149,6 +152,7 @@ impl Record {
             goal,
             plan: None,
             adjustment: None,
+            usage: Ledger::default(),
             command: String::new(),
             retry_limit: 0,
             dependencies: Vec::new(),
@@ -345,6 +349,28 @@ impl TaskStore {
         Ok(record)
     }
 
+    pub fn peers(&self, record: &Record) -> Result<Totals> {
+        let mut total = Totals::default();
+        if let Some(plan) = &record.plan
+            && record.usage.budget.limited()
+        {
+            for step in &plan.steps {
+                if step.id == record.id {
+                    continue;
+                }
+                let peer = self
+                    .read(step.id)
+                    .context("Cannot verify the shared plan budget")?;
+                ensure!(
+                    peer.plan.as_ref() == Some(plan) && peer.dependency() == *step,
+                    "Budget belongs to a different plan"
+                );
+                total.combine(&peer.usage.total());
+            }
+        }
+        Ok(total)
+    }
+
     pub fn list(&self, root: &Path) -> Result<Vec<Record>> {
         if !self.directory.try_exists()? {
             return Ok(Vec::new());
@@ -427,6 +453,7 @@ impl TaskStore {
             );
             saved.target.git = record.target.git.clone();
             saved.recover_merge()?;
+            saved.usage.interrupted();
             *record = saved;
         } else {
             ensure!(!self.path(record.id).try_exists()?, "Task already exists");
@@ -646,6 +673,40 @@ mod tests {
     }
 
     #[test]
+    fn shared_budget_counts_other_repositories_once_and_survives_reopening() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = TaskStore {
+            directory: directory.path().join("tasks"),
+        };
+        let mut records = parse("Plan", &catalog(directory.path())?, &proposal().to_string())?;
+        for record in &mut records {
+            record.usage.budget = serde_json::from_value(json!({"tokens":100}))?;
+        }
+        let mut saved = store.publish(records)?;
+        let [(first, lease), (second, _), ..] = saved.as_mut_slice() else {
+            anyhow::bail!("expected parallel tasks")
+        };
+        assert_ne!(first.target.root, second.target.root);
+        first.usage.runs.push(serde_json::from_value(json!({
+            "provider":"codex-acp", "stage":"Plan","started":42, "finished":true,"milliseconds":1500,"tokens":60
+        }))?);
+        lease.save(first)?;
+        second.usage.check(&store.peers(second)?)?;
+        first.usage.check(&store.peers(first)?)?;
+        first.usage.runs.push(serde_json::from_value(json!({
+            "provider":"antigravity-acp", "stage":"Revise","started":2000, "finished":false,"milliseconds":900,"tokens":40
+        }))?);
+        lease.save(first)?;
+        assert!(second.usage.check(&store.peers(second)?).is_err());
+        let mut resumed = first.clone();
+        drop(saved);
+        let _lease = store.acquire(&mut resumed, true)?;
+        assert!(resumed.usage.runs.iter().all(|run| run.finished));
+        assert!(resumed.usage.check(&store.peers(&resumed)?).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn plan_rejects_cycles_unauthorized_targets_agents_or_shell_commands() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let catalog = catalog(directory.path())?;
@@ -762,6 +823,7 @@ mod tests {
             goal: goal.into(),
             plan: None,
             adjustment: None,
+            usage: Ledger::default(),
             command: "echo passed".into(),
             dependencies: Vec::new(),
             roles: vec![role()],

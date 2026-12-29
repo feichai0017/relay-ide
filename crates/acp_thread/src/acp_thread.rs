@@ -3957,6 +3957,7 @@ pub struct AcpThread {
     /// The agent's running total for this session and its subagents. It is unrelated to the
     /// tokens in the context window, and only the agent can add to it.
     cumulative_tokens: Option<u64>,
+    call_tokens: Option<u64>,
     prompt_capabilities: acp_v2::PromptCapabilities,
     available_commands: Vec<acp_v2::AvailableCommand>,
     _observe_prompt_capabilities: Task<anyhow::Result<()>>,
@@ -4327,6 +4328,7 @@ impl AcpThread {
             usage_meta: None,
             cost: None,
             cumulative_tokens: None,
+            call_tokens: None,
             prompt_capabilities,
             available_commands: Vec::new(),
             _observe_prompt_capabilities: task,
@@ -5240,6 +5242,27 @@ impl AcpThread {
         self.cumulative_tokens
     }
 
+    pub fn metered_tokens(&self, cx: &App) -> Option<u64> {
+        // ACP cumulative reports already include child sessions. Per-call updates
+        // are deltas local to one session. Neither is the context window size.
+        if let Some(total) = self.cumulative_tokens {
+            return Some(total);
+        }
+        self.call_tokens
+            .into_iter()
+            .chain(
+                self.subagents()
+                    .filter_map(|child| child.read(cx).metered_tokens(cx)),
+            )
+            .reduce(u64::saturating_add)
+    }
+
+    pub fn record_call_usage(&mut self, total: u64, output: Option<u64>, cx: &mut Context<Self>) {
+        self.call_tokens = Some(self.call_tokens.unwrap_or_default().saturating_add(total));
+        self.add_output_tokens(output, cx);
+        cx.notify();
+    }
+
     pub fn has_pending_edit_tool_calls(&self) -> bool {
         for entry in self.entries.iter().rev() {
             match entry {
@@ -5433,20 +5456,16 @@ impl AcpThread {
                                 acp_v2::Cost::new(cost.amount, cost.currency).meta(cost.meta),
                             )
                         }))
-                        .cumulative_usage(if cx.has_flag::<AcpBetaFeatureFlag>() {
-                            update.cumulative_usage.map_value(|cumulative| {
-                                acp_v2::CumulativeUsage::new(acp_v2::Usage::new(
-                                    cumulative.usage.total_tokens,
-                                ))
-                            })
-                        } else {
-                            MaybeUndefined::Undefined
-                        }),
+                        .cumulative_usage(update.cumulative_usage.map_value(|cumulative| {
+                            acp_v2::CumulativeUsage::new(acp_v2::Usage::new(
+                                cumulative.usage.total_tokens,
+                            ))
+                        })),
                     cx,
                 );
             }
             acp_v1::SessionUpdate::TokenUsage(update) => {
-                self.add_output_tokens(update.usage.output_tokens, cx);
+                self.record_call_usage(update.usage.total_tokens, update.usage.output_tokens, cx);
             }
             acp_v1::SessionUpdate::SessionMessage(message) => {
                 let content = match message.content {
@@ -23957,6 +23976,40 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_metered_tokens_exclude_context_and_add_calls_without_output(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .expect("create test session");
+        thread
+            .update(cx, |thread, cx| {
+                thread.handle_session_update(
+                    acp_v1::SessionUpdate::UsageUpdate(acp_v1::UsageUpdate::new(800, 2048)),
+                    cx,
+                )?;
+                assert_eq!(thread.metered_tokens(cx), None);
+                for tokens in [13, 7] {
+                    thread.handle_session_update(
+                        acp_v1::SessionUpdate::TokenUsage(acp_v1::TokenUsage::new(
+                            acp_v1::Usage::new(tokens),
+                        )),
+                        cx,
+                    )?;
+                }
+                assert_eq!(thread.metered_tokens(cx), Some(20));
+                anyhow::Ok(())
+            })
+            .expect("handle ACP usage updates");
+    }
+
+    #[gpui::test]
     async fn test_token_usage_does_not_clobber_session_usage(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -24025,7 +24078,7 @@ mod tests {
             .unwrap();
         assert_eq!(*output_tokens.borrow(), 300, "each report adds new tokens");
 
-        thread.read_with(cx, |thread, _| {
+        thread.read_with(cx, |thread, cx| {
             let usage = thread.token_usage().expect("token_usage should be set");
             assert_eq!(usage.max_tokens, Some(10000), "max_tokens from UsageUpdate");
             assert_eq!(
@@ -24034,6 +24087,7 @@ mod tests {
                 "used_tokens from UsageUpdate"
             );
             assert_eq!(thread.cumulative_tokens(), Some(900));
+            assert_eq!(thread.metered_tokens(cx), Some(900));
 
             let cost = thread.cost().expect("cost should be set");
             assert!((cost.amount - 0.05).abs() < f64::EPSILON);

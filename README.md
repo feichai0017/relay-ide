@@ -3,7 +3,7 @@
 
 # Relay
 
-Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. In version 0.7, Task Planner can test combined changes, ask agents to diagnose and repair failures, and update pending assignments after upstream merges. You choose whether passing changes merge locally.
+Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. Version 0.8 adds time, token and cost tracking to Task Planner and Task & Merge Center. Choose which agents can work on a plan, set a shared budget and inspect usage for each assignment.
 
 ## 本地使用
 
@@ -17,16 +17,34 @@ Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for wor
 
 直接写入的快照只保留在本次加载的会话中。历史会话能展示哪些改动取决于适配器重新提供的记录。仅通过终端写入且没有上报的修改请在 Git 面板检查。只有补丁、缺少原文或新增的文件只提供预览。跨仓库恢复会打开来源项目。文件有后续变化或未保存编辑时，Relay 会停止恢复。
 
-### V0.7 从一句需求开始
+### V0.8 从一句需求开始
 
 1. 打开 **View → Task Planner**，或从 **Agent Workbench** 点 **Task Planner**。如果已经有计划，点 **New plan**。在 **Requirement** 输入需求，例如「给服务端添加 CSV 导出接口，客户端接入并补上空结果测试」。
-2. 默认选中当前符合条件的仓库。跨仓库时，先用工作台添加项目，再点选参与的仓库。第一项是主仓库 **Primary**。在 **Plan with** 选择已安装的 Codex、Claude Code 或 Antigravity，点 **Generate plan**。单仓库可直接用默认选项。
+2. 默认选中当前符合条件的仓库。跨仓库时，先用工作台添加项目，再点选参与的仓库。第一项是主仓库 **Primary**。在 **Allowed agents** 只保留当前可用的服务，**Plan with** 选择规划者。需要限制用量时先打开 **Budget & rates**，再点 **Generate plan**。
 3. 规划 Agent 会收到需求、所选仓库名、分支名及各仓库可用的 Agent 名称。Relay 为它在主仓库创建独立的 Worktree，并要求只读查看和返回计划。实际权限由适配器控制。需要登录或回复时可点 **Open planner chat** 或对应状态，处理后回到原来的规划标签页。
 4. 查看每项任务的目标仓库、分支、分工与前置任务。要修改需求并重新规划，点 **Change requirement**。在 **Execution** 选择执行方式。使用自动化时，先核对每个仓库的测试命令。点 **Start plan** 后，按提示确认授权，Relay 会保存任务并分派当前能开始的工作。规划和执行都会调用所选服务，可能产生费用。
 5. 进度页分别显示完成的分工和已合并的任务。点 Agent 状态进入会话，点 **Open task** 查看冲突路径、测试输出和合并结果。独立仓库可以并行，同仓库的并行分工使用各自的 Worktree，一起测试和合并。同一仓库的不同任务按顺序合并，所有前置任务都合并后，下游才会自动启动。
 6. 重启后重新打开任一参与任务的仓库，在 **Task Planner** 选择历史计划。缺少项目时点 **Open repository**，再点 **Resume plan** 继续。已完成的分工会跳过，之前失败或停止的分工需要手动 **Retry**。继续前请检查外部操作，合并前重新审阅并测试。
 
 初始计划最多 12 项任务、24 份分工。循环依赖、未知的仓库或 Agent、额外的命令字段和格式错误都会阻止分派。可修改需求或更换规划 Agent 再试。每个执行 Agent 收到本任务的标题、自己的分工和前置合并信息。规划结果可能引用原需求中的内容，分派前请确认可以共享。已启动计划的原始需求和步骤随任务保存在本机，未启动的草稿不会跨重启保留。请勿填写密钥。
+
+### 查看用量与设置预算
+
+在 **Task Planner** 或 **Task & Merge Center** 新建任务时，打开 **Budget & rates**。可同时填写 Token 上限、美元上限和累计 Agent 秒数，留空表示该项不限。例如只填 `Agent seconds = 600`，两个并行会话各运行 5 分钟就达到预算。登录和审批等待时间也计入会话时长。独立任务使用自己的预算，计划内各仓库共享累计用量。
+
+计划页按 Agent 汇总。点 **Open task** 可逐次查看规划、重新规划、执行、重试和失败诊断。规划用量只计入第一项任务一次。**Elapsed** 是从依赖满足后开始准备工作区到最近一次进度更新的实际经过时间，包含暂停、测试和审阅。**Agent time** 累计各会话的运行时间。已派发任务的记录会保存在本机，重启后继续累计。普通聊天和在其他程序中运行的会话不受任务预算控制。
+
+| 显示 | 含义 |
+| --- | --- |
+| `tokens` | 优先使用 ACP 上报的会话累计量，否则累加逐次模型调用。适配器未上报的内部调用无法统计。 |
+| `in context` | 当前上下文占用，仅供参考，不参与计费估算。 |
+| `USD` 等币种 | 服务商回传的会话费用，按币种分别显示。 |
+| `≈ USD … est.` | 有 Token 但没有费用时，使用你给该 Agent 填写的每百万 Token 综合美元单价估算。缓存、不同模型、订阅和折扣可能导致账单不同。 |
+| `—` 或 `partial` | 缺少全部或部分上报数据，实际费用请查服务商账单。 |
+
+达到任意上限时，Relay 会请求取消正在运行的任务会话，暂停自动执行并拦截后续派发。若一个已结束的会话缺少所限的 Token 或美元数据，Relay 也会暂停。审批等待中、并行请求和延迟上报都可能造成超额。需要严格控制支出时请同时使用服务商的限额。
+
+规划后可以修改预算再启动。运行中被暂停时，进入 **Open task → Adjust budget**，检查新限制后点 **Apply budget and continue**。新限制只改当前任务，仍按整个计划的消耗判断。排队中的工作可能立即启动。已停止的分工需要手动 **Retry**，自动测试和合并需要重新授权。
 
 ### 选择自动化程度
 
@@ -84,13 +102,23 @@ The provider buttons under **New worktree** use the editor’s Git worktree serv
 
 Choose **View → Task Planner** or run **agent: open task planner**. Enter a requirement. The current eligible project is selected by default. Use Agent Workbench to add more trusted repositories, then select the ones to include in your plan. The first selection is the primary repository.
 
-Choose an installed planner under **Plan with** and select **Generate plan**. Relay sends the requirement, selected repository names, branches and available agent names to that agent. It asks the planner to inspect a separate checkout of the primary repository read-only. The adapter controls actual permissions. Planning and execution may incur provider charges. Review requests in the planner conversation and return to the original planner tab.
+Under **Allowed agents**, enable only providers that are ready to work. Choose a planner under **Plan with** and select **Generate plan**. Relay sends the requirement, selected repository names, branches and allowed agent names to that agent. It asks the planner to inspect a separate checkout of the primary repository read-only. The adapter controls actual permissions. Planning and execution may incur provider charges. Review requests in the planner conversation and return to the original planner tab.
 
 Review the proposed assignments, branches and dependencies. **Change requirement** lets you revise the request and regenerate. Initial plans can contain up to 12 tasks and 24 assignments. Invalid replies, cycles, unavailable providers, unknown repositories and unexpected fields block dispatch. Each worker receives its task title, its own instructions and merged prerequisite references. Check what each provider will receive before you select **Start plan**.
 
 Tasks in separate repositories can run in parallel. Assignments in one task use separate worktrees and merge together. Relay orders tasks on the same target so each starts from the previous merge. The dashboard tracks completed assignments separately from merged tasks. Select an agent status for its conversation or **Open task** for review, tests and local merge confirmation. Dependent tasks start only after all their prerequisites merge.
 
 After restart, reopen a participating repository, select the saved plan, use **Open repository** for any missing projects and select **Resume plan**. Completed assignments are skipped. Stopped and failed assignments still need **Retry**. Started plans store the original requirement and steps in local task records. Keep secrets out of these fields. Draft plans do not survive a restart.
+
+### Track usage and set budgets
+
+Open **Budget & rates** before generating a plan or dispatching a standalone task. Each positive limit applies to the whole plan across repositories or to the standalone task. Blank limits are unlimited. **Agent seconds** adds parallel sessions, including connection and approval waits. **Elapsed** measures time from task release to its last update, including pauses and tests.
+
+The dashboard groups usage by provider. **Open task** shows each attempt and planning or diagnosis session. The first task carries the plan's initial planning usage. ACP session totals take precedence over per-call token counts. Context occupancy is shown separately. A dash means unavailable, and **partial** means some sessions lack data. Only activity reported to Relay is visible. New unrelated chats and external terminals are outside the budget.
+
+Reported costs stay in their original currencies. If an agent reports tokens without cost, an optional blended USD rate per million tokens gives an estimate marked **est.** The USD limit counts reported USD plus estimates. Missing required data after a session ends pauses automation. Use a time budget for providers without reliable usage reports.
+
+At a limit Relay requests cancellation and blocks further dispatch. Concurrent requests and late reports can exceed the limit. Use provider controls for billing restrictions. **Open task → Adjust budget** changes that task's limits against the combined plan total. Applying a change can start pending work. Retry stopped assignments and authorize automation again when ready.
 
 ### Choose how the plan runs
 
@@ -146,7 +174,7 @@ Relay groups completed tool diffs and direct ACP file writes by user message. It
 
 **Restore file** requires an existing local project file with complete before and after text. A selection with multiple distinct restorable files also offers **Restore turn** or **Restore session**. Relay asks for confirmation and checks every file against its recorded result before editing any buffer. New files, patch-only reports and incomplete snapshots are preview-only. Unsaved edits, conflicts and changed files block restore. Restores are undoable in each editor and follow your autosave settings. The conversation history stays intact.
 
-Run `cargo test --locked -p agent_ui --lib -- agent_plan task_plan agent_task task_store task_merge agent_workbench agent_hub session_diff` for focused tests. These use simulated ACP agents and temporary Git repositories and need no provider credentials.
+Run `cargo test --locked -p agent_ui -p agent_servers -p acp_thread --lib -- agent_plan task_plan agent_task task_store task_merge task_usage agent_workbench agent_hub session_diff token_usage metered_tokens relay_usage` for focused tests. These use simulated ACP agents and temporary Git repositories and need no provider credentials.
 
 ### Upstream
 

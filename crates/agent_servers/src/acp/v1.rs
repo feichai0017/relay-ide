@@ -538,7 +538,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId, acp_beta: bool) -> acp::Cli
         .compaction(acp::CompactionCapabilities::new())
         .notices(acp::NoticeCapabilities::new())
         .cursors(acp_beta.then(acp::SessionCursorsCapabilities::new))
-        .token_usage(acp_beta.then(acp::TokenUsageCapabilities::new));
+        .token_usage(acp::TokenUsageCapabilities::new());
 
     acp::ClientCapabilities::new()
         .fs(acp::FileSystemCapabilities::new()
@@ -5632,6 +5632,20 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    #[test]
+    fn relay_usage_requests_call_counts_without_beta_features() -> anyhow::Result<()> {
+        let capabilities = serde_json::to_value(client_capabilities_for_agent(
+            &AgentId::new("codex-acp"),
+            false,
+        ))?;
+        assert_eq!(
+            capabilities.pointer("/session/tokenUsage"),
+            Some(&serde_json::json!({}))
+        );
+        assert!(capabilities.pointer("/session/cursors").is_none());
+        Ok(())
     }
 
     #[test]

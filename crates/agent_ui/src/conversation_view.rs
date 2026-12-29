@@ -856,6 +856,7 @@ pub(crate) enum ConversationStatus {
     Question,
     Idle,
     Unconfirmed,
+    RegionBlocked,
     Error,
 }
 
@@ -1016,6 +1017,9 @@ impl ConversationView {
             acp_thread::ThreadStatus::Unconfirmed => ConversationStatus::Unconfirmed,
             acp_thread::ThreadStatus::Generating => ConversationStatus::Running,
             acp_thread::ThreadStatus::Idle if thread.is_draft_thread() => ConversationStatus::Ready,
+            acp_thread::ThreadStatus::Idle if self.region_blocked(thread) => {
+                ConversationStatus::RegionBlocked
+            }
             acp_thread::ThreadStatus::Idle => ConversationStatus::Idle,
         }
     }
@@ -2155,6 +2159,25 @@ impl ConversationView {
                 LoadError::Exited { .. } => format!("{} Exited", self.agent.agent_id()).into(),
                 LoadError::Other(_) => format!("Error Loading {}", self.agent.agent_id()).into(),
             },
+        }
+    }
+
+    pub(crate) fn cancel_task_turn(&mut self, cx: &mut Context<Self>) {
+        // The startup task owns the auto-submit prompt until the session connects.
+        // Cancelling just the active thread would still send it after sign-in.
+        if self.is_loading()
+            || self
+                .as_connected()
+                .is_some_and(|state| state.deferred_start.is_some())
+        {
+            self.set_server_state(
+                ServerState::LoadError {
+                    error: LoadError::Other("Task stopped before the agent connected".into()),
+                },
+                cx,
+            );
+        } else if let Some(root) = self.root_thread_view() {
+            root.update(cx, |root, cx| root.cancel_generation(cx));
         }
     }
 
@@ -9795,6 +9818,44 @@ pub(crate) mod tests {
             }));
             assert_eq!(*connection.new_session_calls.lock(), 1);
         }
+    }
+
+    #[gpui::test]
+    async fn relay_usage_budget_stop_drops_a_pending_prompt_before_sign_in(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let mut connection = AuthGatedAgentConnection::new();
+        let signed_out = acp_v2::AuthStatusResponse::new(acp_v2::AuthState::Unauthenticated);
+        let (mut reports, receiver) = watch::channel(Some(signed_out));
+        connection.auth_status = Some(receiver);
+        let content = AgentInitialContent::ContentBlock {
+            blocks: vec!["do not send".into()],
+            auto_submit: true,
+        };
+        let (view, cx) = setup_conversation_view_with_initial_content(
+            StubAgentServer::new(connection.clone()),
+            content,
+            cx,
+        )
+        .await;
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.status(cx)),
+            ConversationStatus::SignIn
+        );
+        view.update(cx, |view, cx| view.cancel_task_turn(cx));
+        *connection.authenticated.lock() = true;
+        reports
+            .send(Some(acp_v2::AuthStatusResponse::new(
+                acp_v2::AuthState::Authenticated,
+            )))
+            .expect("report login");
+        cx.run_until_parked();
+        assert_eq!(*connection.new_session_calls.lock(), 0);
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.status(cx)),
+            ConversationStatus::Error
+        );
     }
 
     #[gpui::test]

@@ -182,7 +182,7 @@ impl AgentTask {
             return;
         }
         if let Some((_, view)) = self.analysis_view() {
-            view.update(cx, |view, cx| view.cancel_generation(cx));
+            view.update(cx, |view, cx| view.cancel_task_turn(cx));
         }
         if self.busy == Some(Operation::Adapt) {
             self.scheduler = None;
@@ -218,7 +218,8 @@ impl AgentTask {
         else {
             return;
         };
-        if self.busy.is_some() || self.saving || self.merged.is_some() {
+        if self.busy.is_some() || self.saving || self.merged.is_some() || self.budget_hold.is_some()
+        {
             return;
         }
         if record
@@ -311,6 +312,7 @@ impl AgentTask {
             first.workspace.clone(),
             worker.root.clone(),
             provider,
+            Stage::Revise,
             format!("Revise · {}", record.goal),
             task_plan::feedback_prompt(record, task_plan::Feedback::Merged(&changes))?,
             Self::connected,
@@ -363,6 +365,7 @@ impl AgentTask {
             owner.clone(),
             worker.root.clone(),
             provider,
+            Stage::Diagnose,
             format!("Diagnose · {}", record.goal),
             prompt,
             Self::connected,

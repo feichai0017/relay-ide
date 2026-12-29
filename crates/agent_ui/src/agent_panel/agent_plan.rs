@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result, ensure};
@@ -28,24 +32,66 @@ use super::{
     },
     task_merge::Target,
     task_plan::{self, Destination},
-    task_store::{Plan, Progress, Record, TaskStore},
+    task_store::{Lease, Plan, Progress, Record, TaskStore},
+    task_usage::{BudgetFields, Ledger, Run, Stage, Totals},
 };
 use crate::{
     AgentInitialContent, AgentThreadSource, ConversationView, conversation_view::ConversationStatus,
 };
 
-pub(super) async fn planning_turn<T: 'static>(
+pub(super) trait PlanningClient: Sized + 'static {
+    fn ledger(&mut self) -> Result<&mut Ledger>;
+    fn checkpoint(&self) -> Option<(Arc<Lease>, Record)> {
+        None
+    }
+}
+
+impl PlanningClient for AgentPlan {
+    fn ledger(&mut self) -> Result<&mut Ledger> {
+        Ok(&mut self.usage)
+    }
+}
+
+impl PlanningClient for AgentTask {
+    fn ledger(&mut self) -> Result<&mut Ledger> {
+        self.usage_mut()
+    }
+    fn checkpoint(&self) -> Option<(Arc<Lease>, Record)> {
+        self.planning_checkpoint()
+    }
+}
+
+async fn planning_peers<T: PlanningClient>(
+    this: &WeakEntity<T>,
+    cx: &mut AsyncWindowContext,
+) -> Result<Totals> {
+    if let Some((lease, record)) = this.read_with(cx, |this, _| this.checkpoint())? {
+        cx.background_spawn(async move {
+            lease.save(&record).context("Saving planning usage")?;
+            lease.store.peers(&record)
+        })
+        .await
+    } else {
+        Ok(Totals::default())
+    }
+}
+
+pub(super) async fn planning_turn<T: PlanningClient>(
     this: &WeakEntity<T>,
     owner: WeakEntity<Workspace>,
     root: PathBuf,
     provider: (&'static str, &'static str),
+    stage: Stage,
     title: String,
     prompt: String,
     connected: fn(&mut T, WeakEntity<Workspace>, Entity<ConversationView>),
     cx: &mut AsyncWindowContext,
 ) -> Result<String> {
+    let mut peers = planning_peers(this, cx).await?;
+    let mut checked = Instant::now();
     let (sender, receiver) = async_channel::bounded(1);
     let (view, _watch) = this.update_in(cx, |this, window, cx| {
+        this.ledger()?.check(&peers)?;
         let (_, workspace) = owner_in_window(&owner, window, cx)?;
         ensure!(
             checked_root(&owner, window, cx)? == root,
@@ -83,14 +129,42 @@ pub(super) async fn planning_turn<T: 'static>(
             }
             cx.notify();
         });
+        let mut run = Run::new(provider.0, stage.clone());
+        run.view = Some(view.downgrade());
+        this.ledger()?.runs.push(run);
         connected(this, owner, view.clone());
         cx.notify();
         anyhow::Ok((view, watch))
     })??;
     loop {
-        let response = view.read_with(cx, |view, cx| match progress(view, cx) {
+        let state = this.update(cx, |this, cx| {
+            let usage = this.ledger()?;
+            let state = progress(view.read(cx), cx);
+            let done = matches!(state, Progress::Done | Progress::Failed | Progress::Stopped);
+            usage.refresh(cx);
+            if stage != Stage::Plan {
+                usage.mark();
+            }
+            cx.notify();
+            if (!done || stage != Stage::Plan)
+                && let Err(error) = usage.check(&peers)
+            {
+                if !done {
+                    view.update(cx, |view, cx| view.cancel_task_turn(cx));
+                }
+                usage.interrupted();
+                return Err(error.context("Budget paused planning"));
+            }
+            anyhow::Ok(state)
+        })??;
+        let response = view.read_with(cx, |view, cx| match state {
             Progress::Failed => {
                 anyhow::bail!("Planner failed. Open its conversation for details.")
+            }
+            Progress::Stopped if view.status(cx) == ConversationStatus::RegionBlocked => {
+                anyhow::bail!(
+                    "The planning agent's API is unavailable in this region. Choose another agent."
+                )
             }
             Progress::Stopped => {
                 anyhow::bail!("Planner stopped before returning a complete plan.")
@@ -104,7 +178,25 @@ pub(super) async fn planning_turn<T: 'static>(
         if let Some(response) = response {
             return Ok(response);
         }
-        receiver.recv().await?;
+        let timer = cx.background_executor().timer(Duration::from_secs(1));
+        let event = receiver.recv();
+        futures::pin_mut!(event, timer);
+        if let futures::future::Either::Right((result, _)) =
+            futures::future::select(timer, event).await
+        {
+            result?;
+        }
+        if checked.elapsed() >= Duration::from_secs(1) {
+            checked = Instant::now();
+            match planning_peers(this, cx).await {
+                Ok(latest) => peers = latest,
+                Err(error) => {
+                    view.update(cx, |view, cx| view.cancel_task_turn(cx));
+                    this.update(cx, |this, _| this.ledger().map(Ledger::interrupted))??;
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 
@@ -211,7 +303,10 @@ pub(super) struct AgentPlan {
     requirement: Entity<Editor>,
     repositories: Option<Vec<PathBuf>>,
     planner: Option<&'static str>,
+    excluded: HashSet<&'static str>,
     retries: u8,
+    budget: BudgetFields,
+    usage: Ledger,
     mode: Mode,
     commands: Vec<(PathBuf, Entity<Editor>)>,
     conversation: Option<(WeakEntity<Workspace>, Entity<ConversationView>)>,
@@ -256,7 +351,10 @@ impl AgentPlan {
             requirement: input("Describe what you want to build, including any constraints or acceptance criteria…", 8, window, cx),
             repositories: None,
             planner: None,
+            excluded: HashSet::default(),
             retries: 0,
+            budget: BudgetFields::new(window, cx),
+            usage: Ledger::default(),
             mode: Mode::Manual,
             commands: Vec::new(),
             conversation: None,
@@ -331,6 +429,12 @@ impl AgentPlan {
         cx.notify();
     }
 
+    fn check_budget(&mut self, cx: &App) -> Result<()> {
+        self.usage.refresh(cx);
+        self.usage.budget = self.budget.read(cx)?;
+        self.usage.check(&Totals::default())
+    }
+
     fn generate(
         &mut self,
         sources: Vec<Source>,
@@ -341,6 +445,12 @@ impl AgentPlan {
         if self.busy.is_some() || !self.proposal.is_empty() {
             return;
         }
+        if let Err(error) = self.check_budget(cx) {
+            self.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.budget.lock(true, cx);
         let requirement = self.requirement.read(cx).text(cx).trim().to_owned();
         self.repositories = Some(sources.iter().map(|source| source.root.clone()).collect());
         self.planner = Some(planner);
@@ -353,6 +463,7 @@ impl AgentPlan {
             let result = Self::request_plan(&this, sources, requirement, planner, cx).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = None;
+                this.budget.lock(false, cx);
                 match result {
                     Ok(records) => {
                         for record in &records {
@@ -427,6 +538,7 @@ impl AgentPlan {
             owner,
             root,
             (provider, planner),
+            Stage::Plan,
             format!("Plan · {}", truncate_and_trailoff(&requirement, 50)),
             prompt,
             |this, owner, view| this.conversation = Some((owner, view)),
@@ -462,8 +574,11 @@ impl AgentPlan {
         self.job = None;
         self.busy = None;
         if let Some((_, view)) = &self.conversation {
-            view.update(cx, |view, cx| view.cancel_generation(cx));
+            view.update(cx, |view, cx| view.cancel_task_turn(cx));
         }
+        self.usage.refresh(cx);
+        self.usage.interrupted();
+        self.budget.lock(false, cx);
         self.lock(false, cx);
         self.error = Some("Stopped waiting for the plan. No assignments dispatched.".into());
         cx.notify();
@@ -473,9 +588,22 @@ impl AgentPlan {
         if self.busy.is_some() || self.proposal.is_empty() {
             return;
         }
+        if let Err(error) = self.check_budget(cx) {
+            self.error = Some(format!("{error}. Review the plan budget before starting."));
+            self.budget.visible = true;
+            cx.notify();
+            return;
+        }
         let mut records = self.proposal.clone();
+        // Attach planning sessions once so reopening any part of the plan
+        // cannot multiply its planning cost by the number of tasks.
+        if let Some(first) = records.first_mut() {
+            first.usage = self.usage.clone();
+        }
+        self.budget.lock(true, cx);
         let mode = self.mode;
         for record in &mut records {
+            record.usage.budget = self.usage.budget.clone();
             record.retry_limit = self.retries;
             record.command = self
                 .commands
@@ -493,6 +621,7 @@ impl AgentPlan {
             let result = Self::dispatch(records, mode, cx).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = None;
+                this.budget.lock(false, cx);
                 for (_, command) in &this.commands {
                     command.update(cx, |editor, _| editor.set_read_only(false));
                 }
@@ -503,6 +632,7 @@ impl AgentPlan {
                         this.conversation = None;
                         this.repositories = None;
                         this.retries = 0;
+                        this.usage = Ledger::default();
                         this.page = Page::Plan(id);
                         this.requirement
                             .update(cx, |editor, cx| editor.set_text("", window, cx));
@@ -594,10 +724,18 @@ impl AgentPlan {
                 .map(|source| vec![source.root.clone()])
                 .unwrap_or_default()
         });
-        let chosen = selection
+        let mut chosen = selection
             .iter()
             .filter_map(|root| sources.iter().find(|source| source.root == *root).cloned())
             .collect::<Vec<_>>();
+        let available = PROVIDERS
+            .into_iter()
+            .map(|(_, name)| name)
+            .filter(|name| chosen.iter().any(|source| source.agents.contains(name)))
+            .collect::<Vec<_>>();
+        for source in &mut chosen {
+            source.agents.retain(|name| !self.excluded.contains(name));
+        }
         let candidates = chosen
             .first()
             .map(|source| source.agents.as_slice())
@@ -617,7 +755,7 @@ impl AgentPlan {
         } else {
             unavailable.map(|source| {
                 format!(
-                    "Install Codex, Claude Code or Antigravity for {} in Workbench.",
+                    "Enable at least one agent for {}. Install missing agents in Workbench.",
                     repo_name(&source.root)
                 )
             })
@@ -651,6 +789,30 @@ impl AgentPlan {
                     )))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.repositories = Some(next.clone());
+                        this.error = None;
+                        cx.notify();
+                    }))
+            }));
+        let allowed = h_flex()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                Label::new("Allowed agents")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .children(available.into_iter().map(|name| {
+                let allowed = !self.excluded.contains(name);
+                Button::new(format!("allow-{name}"), name)
+                    .toggle_state(allowed)
+                    .disabled(locked)
+                    .tooltip(Tooltip::text(
+                        "Only selected agents may plan, work on assignments and repair failures.",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.excluded.remove(name) {
+                            this.excluded.insert(name);
+                        }
                         this.error = None;
                         cx.notify();
                     }))
@@ -722,11 +884,35 @@ impl AgentPlan {
                     .on_click(cx.listener(|this, _, _, cx| this.edit(cx))),
             );
         }
+        let budget_toggle = Button::new("plan-budget", "Budget & rates")
+            .toggle_state(self.budget.visible)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.budget.visible = !this.budget.visible;
+                if !this.budget.visible && !this.proposal.is_empty() && this.busy.is_none() {
+                    this.error = this.check_budget(cx).err().map(|error| error.to_string());
+                }
+                cx.notify();
+            }));
+        let budget = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child(budget_toggle)
+            .when(!self.budget.visible, |row| {
+                row.child(self.budget.summary(cx))
+            });
         let mut body = v_flex().gap_2()
             .child(Label::new("Requirement").color(Color::Accent))
             .child(AgentTask::field(&self.requirement, cx))
             .child(repositories)
+            .child(allowed)
             .child(options)
+            .child(budget)
+            .when(self.budget.visible, |body| body
+                .child(Label::new("Shared across planning and all tasks in this plan").size(LabelSize::Small).color(Color::Accent))
+                .child(self.budget.render(cx)))
+            .when(!self.usage.runs.is_empty(), |body| {
+                body.child(Label::new(format!("Planning  ·  {}", self.usage.total().label())).size(LabelSize::Small))
+            })
             .when_some(problem, |body, problem| body.child(h_flex().flex_wrap().gap_2()
                 .child(Label::new(problem).size(LabelSize::Small).color(Color::Warning))
                 .child(Button::new("reset-projects", "Reset selection").disabled(locked)
@@ -747,7 +933,14 @@ impl AgentPlan {
                 .map(|task| task.roles.len())
                 .sum::<usize>();
             let busy = self.busy.is_some();
-            body = body.child(Label::new(format!("Review plan  ·  {} tasks  ·  {count} assignments", plan.steps.len())).color(Color::Accent))
+            let tasks = plan.steps.len();
+            let task_label = if tasks == 1 { "task" } else { "tasks" };
+            let assignment_label = if count == 1 {
+                "assignment"
+            } else {
+                "assignments"
+            };
+            body = body.child(Label::new(format!("Review plan  ·  {tasks} {task_label}  ·  {count} {assignment_label}")).color(Color::Accent))
                 .children(self.proposal.iter().enumerate().map(|(index, record)| {
                     Self::render_step(index, plan, record, None, cx)
                 }))
@@ -896,15 +1089,26 @@ impl AgentPlan {
             }
             let text = Label::new(role.instructions.clone()).size(LabelSize::Small);
             if task.is_some() {
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .id(format!("brief-{id}-{role_index}"))
-                        .tooltip(Tooltip::text(role.instructions.clone()))
-                        .child(text.truncate()),
-                )
-                .into_any_element()
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .id(format!("brief-{id}-{role_index}"))
+                                .tooltip(Tooltip::text(role.instructions.clone()))
+                                .child(text.truncate()),
+                        ),
+                    )
+                    .when(role.attempts > 0, |role| {
+                        role.child(
+                            Label::new(record.usage.role(role_index))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .into_any_element()
             } else {
                 v_flex().gap_0p5().child(row).child(text).into_any_element()
             }
@@ -931,7 +1135,20 @@ impl AgentPlan {
                 card.child(Label::new(label).color(color))
             })
             .when_some(task, |card, task| {
-                card.child(task.read(cx).automation_controls(task.downgrade(), cx))
+                card.child(
+                    Label::new(format!(
+                        "Elapsed {}  ·  Agent time {}",
+                        record.usage.elapsed(),
+                        record.usage.total().label()
+                    ))
+                    .size(LabelSize::Small),
+                )
+                .child(
+                    Label::new(format!("Budget  ·  {}", record.usage.budget.label()))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(task.read(cx).automation_controls(task.downgrade(), cx))
             })
             .child(AgentTask::decisions(record))
             .children(assignments)
@@ -965,6 +1182,8 @@ impl AgentPlan {
         tasks: &HashMap<Uuid, Entity<AgentTask>>,
         cx: &App,
     ) -> AnyElement {
+        let mut totals = Totals::default();
+        let mut providers = PROVIDERS.map(|(id, name)| (id, name, Totals::default()));
         let mut assignments = 0;
         let mut finished = 0;
         let mut merged = 0;
@@ -977,6 +1196,10 @@ impl AgentPlan {
                 && let Some(record) = task.read(cx).record()
                 && record.plan.as_ref() == Some(plan)
             {
+                totals.combine(&record.usage.total());
+                for (id, _, usage) in &mut providers {
+                    usage.combine(&record.usage.select(|run| run.provider == *id));
+                }
                 assignments += record.roles.len();
                 finished += record
                     .roles
@@ -1035,6 +1258,31 @@ impl AgentPlan {
             }
         }
         let total = plan.steps.len();
+        let time_label = if missing == 0 {
+            "Plan agent time"
+        } else {
+            "Loaded agent time"
+        };
+        let usage_hint = "Planning is included once in the first task. A dash means usage is unavailable. Estimates use your rates.";
+        let summary = v_flex()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().colors().panel_background)
+            .child(Label::new(format!("{time_label}  ·  {}", totals.label())).color(Color::Accent))
+            .children(
+                providers
+                    .into_iter()
+                    .filter(|(_, _, usage)| !usage.empty())
+                    .map(|(_, name, usage)| {
+                        Label::new(format!("{name}  ·  {}", usage.label())).size(LabelSize::Small)
+                    }),
+            )
+            .child(
+                Label::new(usage_hint)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            );
         v_flex().gap_2().child(Label::new(plan.requirement.clone()))
             .child(h_flex().flex_wrap().gap_3()
                 .when(missing == 0, |row| row
@@ -1060,6 +1308,7 @@ impl AgentPlan {
                             }
                         }))
                 }))
+            .child(summary)
             .when(merged < total, |body| body.child(Label::new("Select an agent's status to review requests. Open a task to inspect test output, resolve conflicts or merge manually.")
                 .color(Color::Muted).size(LabelSize::Small)))
             .children(cards).into_any_element()

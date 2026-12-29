@@ -6,6 +6,7 @@ mod session_diff;
 mod task_merge;
 mod task_plan;
 mod task_store;
+mod task_usage;
 
 use std::{
     cell::Cell,

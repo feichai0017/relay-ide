@@ -380,7 +380,7 @@ impl InboundSessionNotification {
                 Ok(())
             }
             InboundSessionUpdate::TokenUsage(update) => {
-                thread.add_output_tokens(update.usage.output_tokens, cx);
+                thread.record_call_usage(update.usage.total_tokens, update.usage.output_tokens, cx);
                 Ok(())
             }
             InboundSessionUpdate::State(update) => thread.update_session_state(update, cx),
