@@ -3,7 +3,7 @@
 
 # Relay
 
-Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. Version 0.4 adds **Task & Merge Center**. Give agents separate parts of one task, review their combined changes, test them together and merge them into a local branch.
+Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. Version 0.5 saves tasks locally, links dependent work across repositories and lets agents retry failed assignments in their existing Git worktrees.
 
 ## 本地使用
 
@@ -17,7 +17,7 @@ Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for wor
 
 直接写入的快照只保留在本次加载的会话中。历史会话能展示哪些改动取决于适配器重新提供的记录。仅通过终端写入且没有上报的修改请在 Git 面板检查。只有补丁、缺少原文或新增的文件只提供预览。跨仓库恢复会打开来源项目。文件有后续变化或未保存编辑时，Relay 会停止恢复。
 
-### V0.4 任务编排与合并
+### 任务编排与合并
 
 1. 使用 Git 2.38 或更新版本，打开受信任的本地仓库根目录，切到已有提交的目标分支。选择 **View → Task & Merge Center**，或在 **Agent Workbench** 的仓库下点 **New task**。每个任务对应一个仓库、一个目标分支和分派时的提交。
 2. 在 **Shared goal** 填写共同目标，例如「支持批量导入」。分别让 Codex 写解析器、Claude Code 接入 API、Antigravity 补边界测试。不参加的 Agent 留空。点 **Dispatch assignments**，每个参与者会在独立的 Worktree 收到共同目标和自己的分工。点状态查看会话或审批，点 **Diff** 审阅单个 Agent 的改动。
@@ -25,7 +25,14 @@ Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for wor
 4. 先审阅合并结果，再填写测试命令，例如 `cargo test --locked && python3 -m pytest`，点 **Run tests**。测试在合并结果的临时副本中运行，使用当前用户的本机权限。只运行可信代码，先确认依赖可用。测试失败、改写受跟踪文件或切换提交时无法合并。改动代码后要重新检查和测试，改动命令后要重新测试。
 5. 确认目标目录干净，点 **Merge…** 核对分支和提交。确认后 Relay 会把结果合为一个本地提交，保留各 Worktree，不自动推送。此操作使用 `git commit-tree` 和快进合并，跳过常规提交钩子。项目要求的检查请包含在测试命令中。
 
-在当前窗口的 **Agent Workbench** 中点原仓库下的任务即可重新打开。执行期间请保留来源项目、各 Worktree 和会话。任务记录只在本次窗口会话中可用，重启后 Worktree 文件仍在磁盘上。
+### V0.5 依赖、重试和恢复
+
+- **串联多个仓库**。先在 **Agent Workbench** 添加服务端和客户端仓库。分派服务端任务后，在客户端点 **New task**，在 **Start after merge** 选中服务端任务，点 **Queue task**。可同时选择多个未合并的前置任务。等待时可点 **Pause queue** 暂停。
+- **自动放行**。所有前置任务经测试并确认合并后，下游才会创建 Worktree 并分派。相同仓库的后续任务会跟进同一分支的前置提交。不同仓库各自保留测试、审批和合并步骤。下游 Agent 会收到选中任务的标题、仓库名、分支和提交号，请先检查这些信息是否适合共享。
+- **失败重试**。分派前选择 **Automatic retries per agent**，默认关闭，可选 1 次或 2 次。Agent 报错后分别等待 2 秒、4 秒再试。每次重试在原 Worktree 新建会话，可能产生额外费用。审批、登录和等待回复需要你处理。取消、拒绝或用完次数后，若要继续，请先核对原因，再点 **Retry**。测试命令、合并和推送不会自动重试。
+- **重启续做**。重新打开原仓库，从 **Agent Workbench** 选择任务，点 **Resume task**。Relay 重新检查分支、提交、Worktree 和信任状态，已记录完成的分工不会重新发送。中断的分工会使用原目录中的现有改动继续，必要时新建会话。请先检查可能仍在外部运行的操作。逐个恢复要继续的任务，重新审阅和测试后再合并。
+
+从 V0.5 起，分派或排队时开始保存任务。任务 JSON 位于 Relay 数据目录的 `relay-tasks` 子目录，包含目标、分工、路径、会话标识、依赖、尝试次数和测试命令。请勿在输入框中填写密钥。删除或移动工作目录会影响恢复。尚未分派的草稿和 V0.4 的内存任务无法跨重启恢复。
 
 ## Run Relay
 
@@ -56,7 +63,15 @@ Open a trusted local Git root on a branch with an initial commit. Use Git 2.38 o
 3. Review **Combined diff** before using **Run tests**. The command runs in a temporary checkout of the combined result with your local user permissions. Only run trusted code. A failed command or a change to tracked files or HEAD in that checkout blocks the merge. Check and test again after changes to agent files. Editing the command invalidates the test result.
 4. With a clean target checkout, select **Merge…** and confirm the branch and commit. Relay rechecks the target and agent snapshots, creates one local commit with `git commit-tree` and fast-forwards the target branch. Include any required commit hook checks in the test command. Relay keeps the worktrees and does not push.
 
-Keep the projects and conversations open. Reopen a dispatched task from its source repository in Agent Workbench. Task records live in the current window session. Worktree files remain on disk after a restart.
+### Link and resume tasks
+
+Use **New task** in any open repository and select one or more unfinished tasks under **Start after merge**. **Queue task** waits for all selected merges. You can pause the queue while it waits. The downstream agents receive each selected task's title, repository name, branch and commit ID. Tasks on the same branch follow their prerequisites' commits. Each repository keeps its own review, tests and merge confirmation.
+
+Choose **Automatic retries per agent** before dispatch. The default is off. One or two retries start new sessions in the same worktree after two and four seconds. Agent usage may incur charges. Login, approvals and questions still require input. Test commands and merges always require user action.
+
+After a restart, reopen the original project and select its task in **Agent Workbench**. Click **Resume task** to restart a queue or reopen its worktrees. Relay skips completed assignments and continues interrupted ones from saved files, starting a new conversation if needed. Inspect failed or stopped assignments before selecting **Retry**. Verify any external side effects before resuming. Review and test again before merging.
+
+Dispatched and queued tasks are saved locally as JSON under `relay-tasks` in Relay's data directory. Records include instructions, paths, session IDs, dependencies, attempt counts and the test command. Keep secrets out of these fields. Drafts and pre-0.5 tasks have no saved record.
 
 ## Use Agent Hub
 
@@ -81,7 +96,7 @@ Relay groups completed tool diffs and direct ACP file writes by user message. It
 
 **Restore file** requires an existing local project file with complete before and after text. A selection with multiple distinct restorable files also offers **Restore turn** or **Restore session**. Relay asks for confirmation and checks every file against its recorded result before editing any buffer. New files, patch-only reports and incomplete snapshots are preview-only. Unsaved edits, conflicts and changed files block restore. Restores are undoable in each editor and follow your autosave settings. The conversation history stays intact.
 
-Run `cargo test --locked -p agent_ui --lib -- agent_task task_merge agent_workbench agent_hub session_diff` for focused tests. These use simulated ACP agents and temporary Git repositories and need no provider credentials.
+Run `cargo test --locked -p agent_ui --lib -- agent_task task_store task_merge agent_workbench agent_hub session_diff` for focused tests. These use simulated ACP agents and temporary Git repositories and need no provider credentials.
 
 ### Upstream
 

@@ -3,6 +3,7 @@ mod agent_task;
 mod agent_workbench;
 mod session_diff;
 mod task_merge;
+mod task_store;
 
 use std::{
     cell::Cell,
@@ -1512,10 +1513,31 @@ impl AgentPanel {
                 None
             };
 
+            let task_root = workspace.read_with(cx, |workspace, cx| {
+                let roots = workspace.root_paths(cx);
+                if workspace.project().read(cx).is_local() && roots.len() == 1 {
+                    roots.first().cloned()
+                } else {
+                    None
+                }
+            })?;
+            let saved_tasks = if let Some(root) = task_root {
+                cx.background_spawn(async move { task_store::TaskStore::local().list(&root) }).await
+            } else {
+                Ok(Vec::new())
+            };
             let panel = workspace.update_in(cx, |workspace, window, cx| {
                 let panel = cx.new(|cx| Self::new(workspace, window, cx));
 
                 panel.update(cx, |panel, cx| {
+                    use workspace::notifications::NotifyResultExt as _;
+                    if let Some(saved_tasks) = saved_tasks.notify_app_err(cx) {
+                        for record in saved_tasks {
+                            panel.relay_tasks.push(cx.new(|cx| {
+                                agent_task::AgentTask::restore(workspace.weak_handle(), record, window, cx)
+                            }));
+                        }
+                    }
                     let is_via_collab = panel.project.read(cx).is_via_collab();
                     // Collab workspaces only support NativeAgent; clamp any
                     // non-native choice so `set_active` can't bypass the

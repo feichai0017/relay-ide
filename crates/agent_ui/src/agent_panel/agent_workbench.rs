@@ -241,7 +241,7 @@ pub(super) fn review(
     Ok(())
 }
 
-async fn add_repository(
+pub(super) async fn add_repository(
     projects: &WeakEntity<MultiWorkspace>,
     path: PathBuf,
     cx: &mut AsyncWindowContext,

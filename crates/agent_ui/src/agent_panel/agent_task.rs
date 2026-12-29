@@ -1,6 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use agent_client_protocol::v2::schema as acp;
@@ -23,18 +24,18 @@ use super::{
     AgentPanel, CreateThreadOptions,
     agent_hub::{PROVIDERS, installed_provider},
     agent_workbench::{
-        AgentWorkbench, create_isolated_workspace, owner_in_window, review, source_repository,
-        visit_conversation,
+        AgentWorkbench, add_repository, create_isolated_workspace, owner_in_window, review,
+        source_repository, visit_conversation,
     },
     session_diff::preview_editor,
     task_merge::{Preview, Target, TestReport, Worker},
+    task_store::{Dependency, Lease, Progress, Record, Role, TaskStore},
 };
 use crate::{
     AgentInitialContent, AgentThreadSource, ConversationView, conversation_view::ConversationStatus,
 };
 
 struct Brief {
-    provider: &'static str,
     name: &'static str,
     agent: AgentId,
     instructions: String,
@@ -70,15 +71,9 @@ struct Assignment {
     worker: Worker,
     instructions: String,
     workspace: WeakEntity<Workspace>,
-    conversation: WeakEntity<ConversationView>,
-}
-
-struct Plan {
-    owner: WeakEntity<Workspace>,
-    git: Task<Option<PathBuf>>,
-    root: PathBuf,
-    goal: String,
-    briefs: Vec<Brief>,
+    conversation: Option<WeakEntity<ConversationView>>,
+    retry_at: Option<Instant>,
+    retry_requested: bool,
 }
 
 struct Team {
@@ -99,114 +94,282 @@ fn checked_root(owner: &WeakEntity<Workspace>, window: &Window, cx: &App) -> Res
     Ok(repository.read(cx).work_directory_abs_path.to_path_buf())
 }
 
-impl Plan {
-    async fn dispatch(self, cx: &mut AsyncWindowContext) -> Result<Team> {
-        let git = self.git.await.unwrap_or_else(|| "git".into());
-        let root = self.root;
-        let target = cx
-            .background_spawn(async move { Target::capture(git, root) })
-            .await?;
-        let mut prepared = Vec::new();
-        for brief in self.briefs {
-            let workspace = create_isolated_workspace(self.owner.clone(), brief.provider, cx)
-                .await
-                .with_context(|| format!("Preparing {}", brief.name))?;
-            let owner = workspace.downgrade();
-            let root = cx.update(|window, cx| checked_root(&owner, window, cx))??;
-            let worker = Worker {
-                name: brief.name.into(),
-                root,
-            };
-            prepared.push((brief, worker, owner));
+fn adapter(
+    owner: &WeakEntity<Workspace>,
+    role: &Role,
+    window: &Window,
+    cx: &App,
+) -> Result<AgentId> {
+    let (_, workspace) = owner_in_window(owner, window, cx)?;
+    let (provider, name) = role.provider()?;
+    let project = workspace.read(cx).project().read(cx);
+    let servers = project.agent_server_store().read(cx);
+    installed_provider(servers.external_agents(), provider, name)
+        .with_context(|| format!("Install {name} in Agent Workbench first"))
+}
+
+fn progress(view: &ConversationView, cx: &App) -> Progress {
+    let status = view.status(cx);
+    let thread = view.root_thread(cx);
+    let thread = thread.as_ref().map(|thread| thread.read(cx));
+    let reason = thread.and_then(|thread| match thread.foreground_state()? {
+        acp::StateUpdate::Idle(idle) => idle.stop_reason.as_ref(),
+        _ => None,
+    });
+    let submitted = status == ConversationStatus::Idle
+        && thread.is_some_and(|thread| {
+            thread
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, acp_thread::AgentThreadEntry::UserMessage(_)))
+        });
+    session_progress(
+        status,
+        reason,
+        submitted,
+        thread.is_some_and(|thread| thread.uses_reported_activity()),
+    )
+}
+
+fn session_progress(
+    status: ConversationStatus,
+    reason: Option<&acp::StopReason>,
+    submitted: bool,
+    reported: bool,
+) -> Progress {
+    match status {
+        ConversationStatus::Idle | ConversationStatus::Error
+            if matches!(
+                reason,
+                Some(
+                    acp::StopReason::Refusal
+                        | acp::StopReason::Cancelled
+                        | acp::StopReason::MaxTokens
+                        | acp::StopReason::MaxTurnRequests
+                )
+            ) =>
+        {
+            Progress::Stopped
         }
-        let (target, prepared) = cx
-            .background_spawn(async move {
-                target.verify()?;
-                for (_, worker, _) in &prepared {
-                    ensure!(
-                        target.verify_worker(worker)? == target.base,
-                        "{} started on a different commit",
-                        worker.name
-                    );
-                }
-                anyhow::Ok((target, prepared))
-            })
-            .await?;
-        cx.update(|window, cx| {
-            ensure!(
-                checked_root(&self.owner, window, cx)? == target.root,
-                "The target changed while preparing worktrees"
-            );
-            // Validate every adapter before sending the first message, so a setup failure
-            // doesn't leave half a team working on an abandoned task.
-            let mut ready = Vec::new();
-            for (brief, worker, owner) in prepared {
-                ensure!(
-                    checked_root(&owner, window, cx)? == worker.root,
-                    "The agent worktree changed"
-                );
-                let (_, workspace) = owner_in_window(&owner, window, cx)?;
-                let workspace = workspace.read(cx);
-                let panel = workspace
-                    .panel::<AgentPanel>(cx)
-                    .context("Agent panel unavailable")?;
-                ensure!(
-                    workspace
-                        .project()
-                        .read(cx)
-                        .agent_server_store()
-                        .read(cx)
-                        .external_agents()
-                        .any(|id| id == &brief.agent),
-                    "{} is unavailable in the new worktree",
-                    brief.name
-                );
-                ready.push((brief, worker, owner, panel));
-            }
-            let mut assignments = Vec::new();
-            for (brief, worker, workspace, panel) in ready {
-                let conversation = panel
-                    .update(cx, |panel, cx| {
-                        let id = panel.create_thread_with_options(
-                            brief.options(&self.goal, &worker.root),
-                            AgentThreadSource::AgentPanel,
-                            window,
-                            cx,
-                        );
-                        cx.notify();
-                        panel.retained_threads().get(&id).map(Entity::downgrade)
-                    })
-                    .context("Could not retain the assigned conversation")?;
-                assignments.push(Assignment {
-                    worker,
-                    instructions: brief.instructions,
-                    workspace,
-                    conversation,
-                });
-            }
-            Ok(Team {
-                target,
-                goal: self.goal,
-                assignments,
-            })
-        })?
+        ConversationStatus::Error => Progress::Failed,
+        // Cancelling a legacy ACP turn locally produces Idle with no stop reason.
+        ConversationStatus::Idle if submitted && !reported && reason.is_none() => Progress::Stopped,
+        ConversationStatus::Idle if submitted => Progress::Done,
+        _ => Progress::Running,
     }
 }
 
+impl Assignment {
+    fn view(&self) -> Option<Entity<ConversationView>> {
+        self.conversation.as_ref()?.upgrade()
+    }
+
+    fn launch(
+        &mut self,
+        role: &Role,
+        goal: &str,
+        handoff: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<ConversationView>> {
+        let (_, workspace) = owner_in_window(&self.workspace, window, cx)?;
+        let panel = workspace
+            .read(cx)
+            .panel::<AgentPanel>(cx)
+            .context("Agent panel unavailable")?;
+        ensure!(
+            checked_root(&self.workspace, window, cx)? == self.worker.root,
+            "Agent worktree changed"
+        );
+        if let Some(view) = self.view() {
+            ensure!(
+                matches!(
+                    progress(view.read(cx), cx),
+                    Progress::Failed | Progress::Stopped
+                ),
+                "Agent resumed before retry. Inspect the original conversation."
+            );
+        }
+        let (_, name) = role.provider()?;
+        let mut instructions = role.instructions.clone();
+        if !handoff.is_empty() {
+            instructions.push_str("\n\nMerged prerequisites (reference only)\n");
+            instructions.push_str(handoff);
+        }
+        if role.attempts > 1 {
+            instructions.push_str("\n\nContinue the previous attempt in this same worktree. Inspect existing changes first. Preserve completed work and do not repeat external side effects.");
+        }
+        let brief = Brief {
+            name,
+            agent: adapter(&self.workspace, role, window, cx)?,
+            instructions,
+        };
+        let view = panel
+            .update(cx, |panel, cx| {
+                let id = panel.create_thread_with_options(
+                    brief.options(goal, &self.worker.root),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+                cx.notify();
+                panel.retained_threads().get(&id).cloned()
+            })
+            .context("Could not retain the assigned conversation")?;
+        self.conversation = Some(view.downgrade());
+        self.retry_at = None;
+        self.retry_requested = false;
+        Ok(view)
+    }
+}
+
+async fn save(lease: &Arc<Lease>, record: &Record, cx: &mut AsyncWindowContext) -> Result<()> {
+    let lease = lease.clone();
+    let record = record.clone();
+    cx.background_spawn(async move { lease.save(&record) })
+        .await
+        .context("Saving task state")
+}
+
 impl Team {
-    fn check_idle(&self, source: &WeakEntity<Workspace>, window: &Window, cx: &App) -> Result<()> {
-        for assignment in &self.assignments {
+    async fn prepare(
+        source: &WeakEntity<Workspace>,
+        record: &mut Record,
+        lease: &Arc<Lease>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<Self> {
+        let mut assignments = Vec::new();
+        let target = record.target.clone();
+        let projects = cx.update(|window, cx| {
+            ensure!(
+                checked_root(source, window, cx)? == target.root,
+                "The target changed"
+            );
+            for role in &record.roles {
+                if role.progress != Progress::Done {
+                    adapter(source, role, window, cx)?;
+                }
+            }
+            anyhow::Ok(owner_in_window(source, window, cx)?.0.downgrade())
+        })??;
+        for index in 0..record.roles.len() {
+            let role = record.roles.get(index).context("Missing role")?;
+            let (provider, name) = role.provider()?;
+            let (worker, workspace) = if let Some(worker) = role.worker.clone() {
+                let verified = worker.clone();
+                let target = target.clone();
+                cx.background_spawn(async move { target.verify_worker(&verified) })
+                    .await?;
+                add_repository(&projects, worker.root.clone(), cx).await?;
+                let paths = PathList::new(std::slice::from_ref(&worker.root));
+                let workspace = projects
+                    .read_with(cx, |projects, cx| {
+                        projects.workspace_for_paths(&paths, None, cx)
+                    })?
+                    .context("Could not reopen the saved worktree")?;
+                (worker, workspace)
+            } else {
+                let workspace = create_isolated_workspace(source.clone(), provider, cx)
+                    .await
+                    .with_context(|| format!("Preparing {name}"))?;
+                let root =
+                    cx.update(|window, cx| checked_root(&workspace.downgrade(), window, cx))??;
+                let worker = Worker {
+                    name: name.into(),
+                    root,
+                };
+                let verified = worker.clone();
+                let target = target.clone();
+                cx.background_spawn(async move {
+                    ensure!(
+                        target.verify_worker(&verified)? == target.base,
+                        "{name} started on a different commit"
+                    );
+                    anyhow::Ok(())
+                })
+                .await?;
+                record.roles.get_mut(index).context("Missing role")?.worker = Some(worker.clone());
+                save(lease, record, cx).await?;
+                (worker, workspace)
+            };
+            let role = record.roles.get(index).context("Missing role")?;
+            let owner = workspace.downgrade();
+            let conversation = cx.update(|window, cx| {
+                ensure!(
+                    checked_root(&owner, window, cx)? == worker.root,
+                    "Worktree changed"
+                );
+                if role.progress != Progress::Done {
+                    adapter(&owner, role, window, cx)?;
+                }
+                let panel = workspace
+                    .read(cx)
+                    .panel::<AgentPanel>(cx)
+                    .context("Agent panel unavailable")?;
+                let mut existing = None;
+                for (view, status) in panel.read(cx).hub_threads(false, cx) {
+                    let matching = role.session.as_ref().is_some_and(|session| {
+                        view.read(cx).root_thread(cx).is_some_and(|thread| {
+                            thread.read(cx).session_id().to_string() == *session
+                        })
+                    });
+                    if matching
+                        && (status == ConversationStatus::Running
+                            || status.needs_input()
+                            || (role.progress == Progress::Done
+                                && progress(view.read(cx), cx) == Progress::Done))
+                    {
+                        existing = Some(view.downgrade());
+                    } else {
+                        ensure!(
+                            !matches!(
+                                status,
+                                ConversationStatus::Running | ConversationStatus::Unconfirmed
+                            ) && !status.needs_input(),
+                            "Another session in {name}'s worktree needs attention"
+                        );
+                    }
+                }
+                anyhow::Ok(existing)
+            })??;
+            assignments.push(Assignment {
+                worker,
+                workspace: owner,
+                instructions: role.instructions.clone(),
+                conversation,
+                retry_at: None,
+                retry_requested: false,
+            });
+        }
+        Ok(Self {
+            target,
+            goal: record.goal.clone(),
+            assignments,
+        })
+    }
+    fn check_idle(
+        &self,
+        source: &WeakEntity<Workspace>,
+        record: &Record,
+        window: &Window,
+        cx: &App,
+    ) -> Result<()> {
+        for (assignment, role) in self.assignments.iter().zip(&record.roles) {
             let worker = &assignment.worker;
-            let conversation = assignment
-                .conversation
-                .upgrade()
-                .with_context(|| format!("{} session closed", worker.name))?;
+            ensure!(
+                role.progress == Progress::Done,
+                "Wait for {} to finish and resolve any requests in Inbox",
+                worker.name
+            );
+            let Some(conversation) = assignment.view() else {
+                continue;
+            };
             let view = conversation.read(cx);
             let (_, owner) = owner_in_window(&assignment.workspace, window, cx)?;
             ensure!(
                 view.root_thread(cx)
                     .is_some_and(|thread| thread.read(cx).project() == owner.read(cx).project())
-                    && view.status(cx) == ConversationStatus::Idle,
+                    && progress(view, cx) == Progress::Done,
                 "Wait for {} to finish and resolve any requests in Inbox",
                 worker.name
             );
@@ -246,7 +409,7 @@ impl Operation {
 }
 
 enum Outcome {
-    Assigned(Team),
+    Registered(Record, Arc<Lease>),
     Checked(Preview),
     Tested(TestReport),
     Merged(String),
@@ -259,6 +422,13 @@ pub(super) struct AgentTask {
     goal: Entity<Editor>,
     roles: [Entity<Editor>; 3],
     command: Entity<Editor>,
+    dependencies: Vec<Dependency>,
+    retry_limit: u8,
+    record: Option<Record>,
+    lease: Option<Arc<Lease>>,
+    scheduler: Option<Task<()>>,
+    wake: Option<async_channel::Sender<()>>,
+    saving: bool,
     team: Option<Team>,
     preview: Option<Arc<Preview>>,
     report: Option<Arc<TestReport>>,
@@ -293,7 +463,7 @@ impl AgentTask {
     ) {
         let existing = workspace
             .items_of_type::<Self>(cx)
-            .find(|task| task.read(cx).team.is_none());
+            .find(|task| task.read(cx).record.is_none());
         let previous = workspace
             .panel::<AgentPanel>(cx)
             .and_then(|panel| panel.read(cx).relay_tasks.last().cloned());
@@ -326,6 +496,7 @@ impl AgentTask {
                     this.show_output = false;
                     this.error = None;
                 }
+                this.wake();
                 cx.notify();
             }
         });
@@ -339,6 +510,13 @@ impl AgentTask {
                 input("e.g. Cover edge cases with tests", 4, window, cx),
             ],
             command,
+            dependencies: Vec::new(),
+            retry_limit: 0,
+            record: None,
+            lease: None,
+            scheduler: None,
+            wake: None,
+            saving: false,
             team: None,
             preview: None,
             report: None,
@@ -353,53 +531,334 @@ impl AgentTask {
         }
     }
 
-    fn plan(&self, window: &Window, cx: &App) -> Result<Plan> {
+    pub(super) fn restore(
+        source: WeakEntity<Workspace>,
+        record: Record,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut task = Self::new(source, window, cx);
+        task.command.update(cx, |field, cx| {
+            field.set_text(record.command.clone(), window, cx)
+        });
+        task.merged = record.merged.clone();
+        task.record = Some(record);
+        task.lock_fields(false, cx);
+        task
+    }
+
+    fn register(&self, window: &Window, cx: &Context<Self>) -> Result<Task<Result<Outcome>>> {
         let root = checked_root(&self.source, window, cx)?;
         let (_, workspace) = owner_in_window(&self.source, window, cx)?;
         let workspace = workspace.read(cx);
         workspace
             .panel::<AgentPanel>(cx)
             .context("Enable the Agent Panel first")?;
-        let project = workspace.project().read(cx);
-        let repository = source_repository(project, cx)?;
-        let servers = project.agent_server_store().read(cx);
+        let repository = source_repository(workspace.project().read(cx), cx)?;
+        let binary = repository.read(cx).git_binary_path(cx);
+        let saved = self.record.clone();
+        let mut roles = Vec::new();
         let goal = self.goal.read(cx).text(cx).trim().to_owned();
-        ensure!(!goal.is_empty(), "Enter a shared goal");
-        let mut briefs = Vec::new();
-        for ((provider, name), field) in PROVIDERS.into_iter().zip(&self.roles) {
-            let instructions = field.read(cx).text(cx).trim().to_owned();
-            if instructions.is_empty() {
-                continue;
+        let command = self.command.read(cx).text(cx);
+        let dependencies = self.dependencies.clone();
+        let retry_limit = self.retry_limit;
+        if let Some(record) = &saved {
+            ensure!(root == record.target.root, "Reopen the original target");
+        } else {
+            ensure!(!goal.is_empty(), "Enter a shared goal");
+            for ((provider, _), field) in PROVIDERS.into_iter().zip(&self.roles) {
+                let instructions = field.read(cx).text(cx).trim().to_owned();
+                if instructions.is_empty() {
+                    continue;
+                }
+                let role = Role {
+                    provider: provider.into(),
+                    instructions,
+                    attempts: 0,
+                    retries: 0,
+                    worker: None,
+                    progress: Progress::Pending,
+                    session: None,
+                };
+                adapter(&self.source, &role, window, cx)?;
+                roles.push(role);
             }
-            let agent = installed_provider(servers.external_agents(), provider, name)
-                .with_context(|| {
-                    format!("Install {name} via Agent Workbench or leave its assignment blank")
-                })?;
-            briefs.push(Brief {
-                provider,
-                name,
-                agent,
-                instructions,
-            });
+            ensure!(!roles.is_empty(), "Fill in at least one assignment");
         }
-        ensure!(!briefs.is_empty(), "Fill in at least one assignment");
-        Ok(Plan {
-            owner: self.source.clone(),
-            git: repository.read(cx).git_binary_path(cx),
-            root,
-            goal,
-            briefs,
-        })
+        Ok(cx.background_spawn(async move {
+            let binary = binary.await.unwrap_or_else(|| "git".into());
+            let resume = saved.is_some();
+            let mut record = if let Some(mut record) = saved {
+                record.target.git = binary;
+                record
+            } else {
+                Record {
+                    id: uuid::Uuid::new_v4(),
+                    version: 1,
+                    created: chrono::Utc::now().timestamp_millis(),
+                    target: Target::capture(binary, root)?,
+                    roles,
+                    goal,
+                    command,
+                    retry_limit,
+                    dependencies,
+                    handoff: None,
+                    merging: None,
+                    merged: None,
+                }
+            };
+            let lease = TaskStore::local().acquire(&mut record, resume)?;
+            Ok(Outcome::Registered(record, Arc::new(lease)))
+        }))
+    }
+
+    fn wake(&self) {
+        if let Some(sender) = &self.wake
+            && let Err(async_channel::TrySendError::Closed(())) = sender.try_send(())
+        {
+            log::warn!("Task scheduler stopped");
+        }
+    }
+
+    fn observe(&mut self, view: &Entity<ConversationView>, cx: &mut Context<Self>) {
+        self.subscriptions.push(cx.observe(view, |this, _, cx| {
+            this.wake();
+            cx.notify();
+        }));
+    }
+
+    fn run(
+        &mut self,
+        record: Record,
+        lease: Arc<Lease>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = self.source.clone();
+        let (sender, receiver) = async_channel::bounded(1);
+        self.lease = Some(lease.clone());
+        self.wake = Some(sender);
+        self.scheduler = Some(cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = Self::coordinate(&this, source, record, lease, receiver, cx).await {
+                this.update_in(cx, |this, window, cx| {
+                    this.lease = None;
+                    this.wake = None;
+                    this.saving = false;
+                    this.team = None;
+                    this.preview = None;
+                    this.report = None;
+                    this.subscriptions.truncate(1);
+                    this.finish(Err(error), window, cx);
+                })
+                .log_err();
+            }
+        }));
+    }
+
+    async fn coordinate(
+        this: &WeakEntity<Self>,
+        source: WeakEntity<Workspace>,
+        mut record: Record,
+        lease: Arc<Lease>,
+        wake: async_channel::Receiver<()>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        loop {
+            let store = lease.store.clone();
+            let (updated, released) = cx
+                .background_spawn(async move {
+                    let ready = record.release(&store)?;
+                    anyhow::Ok((record, ready))
+                })
+                .await?;
+            record = updated;
+            if released {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+        }
+        save(&lease, &record, cx).await?;
+        this.update(cx, |this, cx| {
+            this.record = Some(record.clone());
+            this.saving = true;
+            cx.notify();
+        })?;
+        let team = Team::prepare(&source, &mut record, &lease, cx).await?;
+        this.update(cx, |this, cx| {
+            this.record = Some(record.clone());
+            for assignment in &team.assignments {
+                if let Some(view) = assignment.view() {
+                    this.observe(&view, cx);
+                }
+            }
+            this.team = Some(team);
+            this.saving = false;
+            this.lock_fields(false, cx);
+            cx.notify();
+        })?;
+        loop {
+            let (next, launches, delay) = this.update(cx, |this, cx| this.step(cx))??;
+            if next != record || !launches.is_empty() {
+                record = next;
+                let target = record.target.clone();
+                let workers = launches
+                    .iter()
+                    .filter_map(|index| record.roles.get(*index)?.worker.clone())
+                    .collect::<Vec<_>>();
+                if !workers.is_empty() {
+                    cx.background_spawn(async move {
+                        target.verify()?;
+                        for worker in workers {
+                            target.verify_worker(&worker)?;
+                        }
+                        anyhow::Ok(())
+                    })
+                    .await?;
+                }
+                // Checkpoint the attempt before submitting to ACP. After a crash, only an
+                // explicit resume may continue work whose outcome was never acknowledged.
+                save(&lease, &record, cx).await?;
+                this.update_in(cx, |this, window, cx| {
+                    if !launches.is_empty() {
+                        ensure!(
+                            checked_root(&source, window, cx)? == record.target.root,
+                            "The target changed"
+                        );
+                    }
+                    for index in launches {
+                        let role = record
+                            .roles
+                            .get(index)
+                            .context("Missing saved assignment")?;
+                        let assignment = this
+                            .team
+                            .as_mut()
+                            .and_then(|team| team.assignments.get_mut(index))
+                            .context("Missing worktree")?;
+                        let view = assignment.launch(
+                            role,
+                            &record.goal,
+                            record.handoff.as_deref().unwrap_or_default(),
+                            window,
+                            cx,
+                        )?;
+                        this.observe(&view, cx);
+                        this.wake();
+                    }
+                    this.saving = false;
+                    cx.notify();
+                    anyhow::Ok(())
+                })??;
+            }
+            if let Some(delay) = delay {
+                let timer = cx.background_executor().timer(delay);
+                let event = wake.recv();
+                futures::pin_mut!(timer, event);
+                if let futures::future::Either::Right((result, _)) =
+                    futures::future::select(timer, event).await
+                {
+                    result?;
+                }
+            } else {
+                wake.recv().await?;
+            }
+        }
+    }
+
+    fn step(&mut self, cx: &mut Context<Self>) -> Result<(Record, Vec<usize>, Option<Duration>)> {
+        let record = self.record.as_mut().context("Missing task")?;
+        let team = self.team.as_mut().context("Missing assignments")?;
+        let mut launches = Vec::new();
+        let mut delay: Option<Duration> = None;
+        if self.busy.is_some() {
+            return Ok((record.clone(), launches, delay));
+        }
+        let mut changed = false;
+        let now = Instant::now();
+        let command = self.command.read(cx).text(cx);
+        if record.command != command {
+            record.command = command;
+            changed = true;
+        }
+        for (index, (role, assignment)) in record
+            .roles
+            .iter_mut()
+            .zip(&mut team.assignments)
+            .enumerate()
+        {
+            let before = role.progress;
+            let mut launch = false;
+            let mut automatic = false;
+            if let Some(view) = assignment.view() {
+                let view = view.read(cx);
+                role.progress = progress(view, cx);
+                if let Some(thread) = view.root_thread(cx) {
+                    let session = thread.read(cx).session_id().to_string();
+                    if role.session.as_ref() != Some(&session) {
+                        role.session = Some(session);
+                        changed = true;
+                    }
+                }
+                if !matches!(role.progress, Progress::Failed | Progress::Stopped) {
+                    assignment.retry_requested = false;
+                    assignment.retry_at = None;
+                } else if assignment.retry_requested {
+                    launch = true;
+                } else if let Some(backoff) = role.retry_delay(record.retry_limit) {
+                    let at = *assignment.retry_at.get_or_insert(now + backoff);
+                    if now >= at {
+                        launch = true;
+                        automatic = true;
+                    } else {
+                        let wait = at.duration_since(now);
+                        delay = Some(delay.unwrap_or(wait).min(wait));
+                    }
+                } else {
+                    assignment.retry_at = None;
+                }
+            } else if role.progress != Progress::Done {
+                if (assignment.conversation.is_none() && role.progress.resumable())
+                    || assignment.retry_requested
+                {
+                    launch = true;
+                } else if assignment.conversation.is_some() {
+                    role.progress = Progress::Stopped;
+                }
+            }
+            if launch {
+                role.start(automatic)?;
+                launches.push(index);
+            }
+            changed |= before != role.progress || launch;
+            if before == Progress::Done && role.progress != Progress::Done {
+                self.preview = None;
+                self.diff = None;
+                self.report = None;
+                self.output = None;
+                self.show_output = false;
+            }
+        }
+        if changed {
+            self.saving = true;
+            cx.notify();
+        }
+        Ok((record.clone(), launches, delay))
     }
 
     fn ready(&self, window: &Window, cx: &App) -> Result<&Team> {
         let team = self.team.as_ref().context("Dispatch this task first")?;
-        team.check_idle(&self.source, window, cx)?;
+        ensure!(!self.saving, "Wait for Relay to save the task");
+        team.check_idle(
+            &self.source,
+            self.record.as_ref().context("Missing task")?,
+            window,
+            cx,
+        )?;
         Ok(team)
     }
 
     fn execute(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.merged.is_some() {
+        if self.busy.is_some() || self.merged.is_some() || self.saving {
             return;
         }
         self.error = None;
@@ -431,8 +890,8 @@ impl AgentTask {
     ) -> Result<Outcome> {
         match operation {
             Operation::Dispatch => {
-                let plan = this.update_in(cx, |this, window, cx| this.plan(window, cx))??;
-                Ok(Outcome::Assigned(plan.dispatch(cx).await?))
+                this.update_in(cx, |this, window, cx| this.register(window, cx))??
+                    .await
             }
             Operation::Check => {
                 let (target, workers) = this.update_in(cx, |this, window, cx| {
@@ -485,18 +944,33 @@ impl AgentTask {
                 if answer.await? != 0 {
                     return Ok(Outcome::Cancelled);
                 }
-                let (preview, goal, report, script) =
+                let (preview, mut record, lease, report, script) =
                     this.update_in(cx, |this, window, cx| {
-                        let team = this.ready(window, cx)?;
+                        this.ready(window, cx)?;
                         anyhow::Ok((
                             this.preview.clone().context("Check conflicts first")?,
-                            team.goal.clone(),
+                            this.record.clone().context("Missing task")?,
+                            this.lease.clone().context("Resume this task first")?,
                             this.report.clone().context("Run tests first")?,
                             this.command.read(cx).text(cx),
                         ))
                     })??;
                 let commit = cx
-                    .background_spawn(async move { preview.merge(&goal, &report, &script) })
+                    .background_spawn(async move {
+                        record.command = script.clone();
+                        let goal = record.goal.clone();
+                        let commit =
+                            preview.merge_with_checkpoint(&goal, &report, &script, |commit| {
+                                record.merging = Some(commit.to_owned());
+                                lease.save(&record)
+                            })?;
+                        record.merging = None;
+                        record.merged = Some(commit.clone());
+                        lease.save(&record).context(
+                            "Merged locally. Resume after reopening to reconcile the task",
+                        )?;
+                        anyhow::Ok(commit)
+                    })
                     .await?;
                 Ok(Outcome::Merged(commit))
             }
@@ -506,29 +980,25 @@ impl AgentTask {
     fn lock_fields(&self, locked: bool, cx: &mut Context<Self>) {
         for field in self.roles.iter().chain([&self.goal]) {
             field.update(cx, |editor, _| {
-                editor.set_read_only(locked || self.team.is_some())
+                editor.set_read_only(locked || self.record.is_some())
             });
         }
         self.command.update(cx, |editor, _| {
-            editor.set_read_only(locked || self.merged.is_some())
+            editor.set_read_only(
+                locked || self.merged.is_some() || (self.record.is_some() && self.team.is_none()),
+            )
         });
     }
 
     fn finish(&mut self, result: Result<Outcome>, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = None;
         match result {
-            Ok(Outcome::Assigned(team)) => {
-                for assignment in &team.assignments {
-                    if let Some(view) = assignment.conversation.upgrade() {
-                        self.subscriptions
-                            .push(cx.observe(&view, |_, _, cx| cx.notify()));
-                    }
-                }
-                self.team = Some(team);
-                if let Some(panel) = self
-                    .source
-                    .upgrade()
-                    .and_then(|source| source.read(cx).panel::<AgentPanel>(cx))
+            Ok(Outcome::Registered(record, lease)) => {
+                if self.record.is_none()
+                    && let Some(panel) = self
+                        .source
+                        .upgrade()
+                        .and_then(|source| source.read(cx).panel::<AgentPanel>(cx))
                 {
                     let task = cx.entity();
                     panel.update(cx, |panel, cx| {
@@ -536,6 +1006,16 @@ impl AgentTask {
                         cx.emit(super::AgentPanelEvent::EntryChanged);
                         cx.notify();
                     });
+                }
+                self.merged = record.merged.clone();
+                self.command.update(cx, |field, cx| {
+                    field.set_text(record.command.clone(), window, cx)
+                });
+                self.record = Some(record.clone());
+                self.output = None;
+                self.show_output = false;
+                if self.merged.is_none() {
+                    self.run(record, lease, window, cx);
                 }
                 cx.emit(ItemEvent::UpdateTab);
             }
@@ -549,6 +1029,12 @@ impl AgentTask {
                 self.show_output = true;
             }
             Ok(Outcome::Merged(commit)) => {
+                if let Some(record) = &mut self.record {
+                    record.merged = Some(commit.clone());
+                }
+                self.scheduler = None;
+                self.wake = None;
+                self.lease = None;
                 self.merged = Some(commit);
                 self.show_output = false;
                 cx.emit(ItemEvent::UpdateTab);
@@ -562,6 +1048,7 @@ impl AgentTask {
             }
         }
         self.lock_fields(false, cx);
+        self.wake();
         cx.notify();
     }
 
@@ -575,21 +1062,49 @@ impl AgentTask {
         if let Some(error) = &self.error {
             return (error.clone(), Color::Error);
         }
-        let Some(team) = &self.team else {
+        let Some(record) = &self.record else {
             return ("New task".into(), Color::Muted);
         };
+        let Some(team) = &self.team else {
+            return if self.lease.is_none() {
+                ("Saved · resume task".into(), Color::Warning)
+            } else if record.handoff.is_none() && !record.dependencies.is_empty() {
+                ("Waiting for upstream merges".into(), Color::Accent)
+            } else {
+                ("Preparing worktrees…".into(), Color::Accent)
+            };
+        };
         let mut idle = 0;
-        for assignment in &team.assignments {
-            let Some(view) = assignment.conversation.upgrade() else {
-                return ("Session closed".into(), Color::Error);
+        for (assignment, role) in team.assignments.iter().zip(&record.roles) {
+            if role.progress == Progress::Done {
+                idle += 1;
+                continue;
+            }
+            if assignment.retry_at.is_some() {
+                return (
+                    format!("{} · retry scheduled", assignment.worker.name),
+                    Color::Warning,
+                );
+            }
+            if role.progress == Progress::Stopped {
+                return (
+                    format!("{} · stopped", assignment.worker.name),
+                    Color::Warning,
+                );
+            }
+            if role.progress == Progress::Failed {
+                return (
+                    format!("{} · retry required", assignment.worker.name),
+                    Color::Error,
+                );
+            }
+            let Some(view) = assignment.view() else {
+                continue;
             };
             let status = view.read(cx).status(cx);
             if status.needs_input() || status == ConversationStatus::Error {
                 let (label, color) = status.label();
                 return (format!("{} · {label}", assignment.worker.name), color);
-            }
-            if status == ConversationStatus::Idle {
-                idle += 1;
             }
         }
         if idle != team.assignments.len() {
@@ -612,7 +1127,7 @@ impl AgentTask {
 
     pub(super) fn summary(&self, cx: &App) -> SharedString {
         let goal = self
-            .team
+            .record
             .as_ref()
             .map(|team| team.goal.as_str())
             .unwrap_or_default();
@@ -636,7 +1151,7 @@ impl AgentTask {
             .child(editor.clone())
     }
 
-    fn render_draft(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_draft(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let agents = self
             .source
             .upgrade()
@@ -674,7 +1189,27 @@ impl AgentTask {
                         )
                         .child(Self::field(editor, cx))
                 });
-        let dispatch = Button::new("dispatch-task", "Dispatch assignments")
+        let mut available = self.dependencies.clone();
+        if let Ok((projects, _)) = owner_in_window(&self.source, window, cx) {
+            for project in projects.read(cx).workspaces() {
+                if let Some(panel) = project.read(cx).panel::<AgentPanel>(cx) {
+                    for task in &panel.read(cx).relay_tasks {
+                        if let Some(record) = &task.read(cx).record
+                            && record.merged.is_none()
+                            && !available.iter().any(|item| item.id == record.id)
+                        {
+                            available.push(record.dependency());
+                        }
+                    }
+                }
+            }
+        }
+        let label = if self.dependencies.is_empty() {
+            "Dispatch assignments"
+        } else {
+            "Queue task"
+        };
+        let dispatch = Button::new("dispatch-task", label)
             .style(ButtonStyle::Filled)
             .color(Color::Accent)
             .disabled(self.busy.is_some())
@@ -690,6 +1225,37 @@ impl AgentTask {
             .child(Label::new("Assignments").color(Color::Accent))
             .child(Label::new(hint).size(LabelSize::Small).color(Color::Muted))
             .children(assignments)
+            .when(!available.is_empty(), |body| {
+                body.child(Label::new("Start after merge").color(Color::Accent))
+                    .child(Label::new("Select prerequisites from open projects. Agents receive their titles, branches and commit IDs.")
+                        .size(LabelSize::Small).color(Color::Muted))
+                    .child(h_flex().gap_1().flex_wrap().children(available.into_iter().map(|dependency| {
+                        let selected = self.dependencies.contains(&dependency);
+                        Button::new(format!("dependency-{}", dependency.id), dependency.label())
+                            .toggle_state(selected)
+                            .disabled(self.busy.is_some())
+                            .tooltip(Tooltip::text(format!("{} · {}", dependency.root.display(), dependency.branch)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if selected {
+                                    this.dependencies.retain(|item| item.id != dependency.id);
+                                } else {
+                                    this.dependencies.push(dependency.clone());
+                                }
+                                cx.notify();
+                            }))
+                    })))
+            })
+            .child(h_flex().gap_2().child(Label::new("Automatic retries per agent"))
+                .children([0, 1, 2].into_iter().map(|limit| {
+                    Button::new(format!("retry-limit-{limit}"), if limit == 0 { "Off".into() } else { limit.to_string() })
+                        .toggle_state(self.retry_limit == limit)
+                        .disabled(self.busy.is_some())
+                        .tooltip(Tooltip::text("A new session continues failed work in the same worktree. Provider charges may apply."))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.retry_limit = limit;
+                            cx.notify();
+                        }))
+                })))
             .child(Label::new("Test command").color(Color::Accent))
             .child(Self::field(&self.command, cx))
             .child(
@@ -706,15 +1272,26 @@ impl AgentTask {
             )
     }
 
-    fn render_assignment(&self, assignment: &Assignment, cx: &App) -> impl IntoElement {
+    fn render_assignment(
+        &self,
+        assignment: &Assignment,
+        role: &Role,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let name = &assignment.worker.name;
         let owner = assignment.workspace.clone();
         let conversation = assignment.conversation.clone();
-        let view = conversation.upgrade();
+        let view = assignment.view();
         let (label, color) = view
             .as_ref()
             .map(|view| view.read(cx).status(cx).label())
-            .unwrap_or(("Closed", Color::Error));
+            .unwrap_or(match role.progress {
+                Progress::Done => ("Saved", Color::Success),
+                Progress::Stopped => ("Stopped", Color::Warning),
+                Progress::Failed => ("Failed", Color::Error),
+                _ => ("Starting…", Color::Muted),
+            });
+        let provider = role.provider.clone();
         let title = format!("{} · {}", assignment.worker.root.display(), name);
         let path = assignment.worker.root.display().to_string();
         h_flex()
@@ -724,6 +1301,34 @@ impl AgentTask {
             .border_color(cx.theme().colors().border_variant)
             .py_1()
             .child(Label::new(name.clone()).color(Color::Accent))
+            .child(
+                Label::new(format!("Attempt {}", role.attempts))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when(
+                matches!(role.progress, Progress::Failed | Progress::Stopped)
+                    && self.merged.is_none(),
+                |row| {
+                    row.child(
+                        Button::new(format!("retry-{name}"), "Retry")
+                            .disabled(self.saving || self.busy.is_some())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let (Some(team), Some(record)) = (&mut this.team, &this.record)
+                                    && let Some((assignment, _)) = team
+                                        .assignments
+                                        .iter_mut()
+                                        .zip(&record.roles)
+                                        .find(|(_, role)| role.provider == provider)
+                                {
+                                    assignment.retry_requested = true;
+                                    this.wake();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex_1()
@@ -743,8 +1348,10 @@ impl AgentTask {
                         let owner = owner.clone();
                         let conversation = conversation.clone();
                         move |_, window, cx| {
-                            visit_conversation(&owner, &conversation, false, window, cx)
-                                .notify_app_err(cx);
+                            if let Some(conversation) = &conversation {
+                                visit_conversation(&owner, conversation, false, window, cx)
+                                    .notify_app_err(cx);
+                            }
                         }
                     }),
             )
@@ -752,19 +1359,69 @@ impl AgentTask {
                 Button::new(format!("diff-{name}"), "Diff")
                     .disabled(view.is_none())
                     .on_click(move |_, window, cx| {
-                        review(&owner, &conversation, title.clone().into(), window, cx)
-                            .notify_app_err(cx);
+                        if let Some(conversation) = &conversation {
+                            review(&owner, conversation, title.clone().into(), window, cx)
+                                .notify_app_err(cx);
+                        }
                     }),
             )
     }
 
-    fn render_team(&self, team: &Team, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn render_saved(&self, record: &Record, cx: &Context<Self>) -> impl IntoElement {
+        let resume = self.lease.is_none() && self.merged.is_none();
+        let waiting = self.lease.is_some()
+            && !self.saving
+            && !record.dependencies.is_empty()
+            && record.handoff.is_none();
+        v_flex().gap_2()
+            .child(Label::new(record.goal.clone()))
+            .child(Label::new(format!("{} · {:.10} · {}", record.target.branch, record.target.base, record.target.root.display()))
+                .size(LabelSize::Small).color(Color::Muted))
+            .children(record.roles.iter().map(|role| {
+                let name = role.provider().map(|(_, name)| name).unwrap_or("Unknown");
+                let state = match role.progress {
+                    Progress::Pending => "Queued",
+                    Progress::Running => "Interrupted",
+                    Progress::Failed => "Failed",
+                    Progress::Stopped => "Stopped",
+                    Progress::Done => "Done",
+                };
+                Label::new(format!("{name} · {state} · Attempts {} · {}", role.attempts, role.instructions))
+            }))
+            .child(Label::new(format!("Automatic retries per agent · {}", record.retry_limit)).size(LabelSize::Small))
+            .when(!record.command.is_empty(), |body| body.child(Self::field(&self.command, cx)))
+            .when(resume, |body| {
+                body.child(Label::new("Resume reopens worktrees and continues queued or interrupted assignments. Use Retry for failed or stopped agents. New sessions may incur charges. Review and test again before merging.")
+                    .color(Color::Muted).size(LabelSize::Small))
+                    .child(h_flex().child(Button::new("resume-task", "Resume task")
+                        .disabled(self.busy.is_some())
+                        .style(ButtonStyle::Filled).color(Color::Accent)
+                        .on_click(cx.listener(|this, _, window, cx| this.execute(Operation::Dispatch, window, cx)))))
+            })
+            .when(waiting, |body| body.child(h_flex().child(
+                Button::new("pause-task", "Pause queue").on_click(cx.listener(|this, _, _, cx| {
+                    this.scheduler = None;
+                    this.wake = None;
+                    this.lease = None;
+                    cx.notify();
+                }))
+            )))
+    }
+
+    fn render_team(
+        &self,
+        team: &Team,
+        record: &Record,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let unavailable = if self.merged.is_none() {
-            team.check_idle(&self.source, window, cx).err()
+            team.check_idle(&self.source, record, window, cx).err()
         } else {
             None
         };
-        let disabled = self.busy.is_some() || self.merged.is_some() || unavailable.is_some();
+        let disabled =
+            self.saving || self.busy.is_some() || self.merged.is_some() || unavailable.is_some();
         let passed = self.report.as_ref().is_some_and(|report| {
             report.passed && report.command == self.command.read(cx).text(cx)
         });
@@ -815,7 +1472,8 @@ impl AgentTask {
             .children(
                 team.assignments
                     .iter()
-                    .map(|assignment| self.render_assignment(assignment, cx)),
+                    .zip(&record.roles)
+                    .map(|(assignment, role)| self.render_assignment(assignment, role, cx)),
             )
             .child(
                 Label::new("Test command · local shell in a temporary checkout")
@@ -852,7 +1510,7 @@ impl Focusable for AgentTask {
 impl Item for AgentTask {
     type Event = ItemEvent;
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
-        let Some(team) = &self.team else {
+        let Some(team) = &self.record else {
             return "Task & Merge Center".into();
         };
         let prefix = if self.merged.is_some() {
@@ -900,7 +1558,7 @@ impl Render for AgentTask {
                     .truncate(),
                 ),
             )
-            .when(self.team.is_some(), |bar| {
+            .when(self.record.is_some(), |bar| {
                 bar.child(
                     Button::new("task-new", "New task")
                         .label_size(LabelSize::Small)
@@ -934,11 +1592,20 @@ impl Render for AgentTask {
             .gap_2()
             .p_3()
             .child(Label::new(status).color(color).truncate())
-            .when_some(self.team.as_ref(), |body, team| {
-                body.child(self.render_team(team, window, cx))
+            .when_some(self.record.as_ref(), |body, record| {
+                let body = body.children(record.dependencies.iter().map(|item| {
+                    Label::new(format!("Requires  {}", item.label()))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                }));
+                if let Some(team) = &self.team {
+                    body.child(self.render_team(team, record, window, cx))
+                } else {
+                    body.child(self.render_saved(record, cx))
+                }
             })
-            .when(self.team.is_none(), |body| {
-                body.child(self.render_draft(cx))
+            .when(self.record.is_none(), |body| {
+                body.child(self.render_draft(window, cx))
             });
         let viewer = if self.show_output {
             &self.output
@@ -991,6 +1658,55 @@ mod tests {
     use acp_thread::{AgentThreadEntry, StubAgentConnection};
     use gpui::{Modifiers, TestAppContext, size};
 
+    #[test]
+    fn interruptions_and_approval_requests_do_not_trigger_failure_retries() {
+        for status in [
+            ConversationStatus::SignIn,
+            ConversationStatus::Approval,
+            ConversationStatus::Question,
+            ConversationStatus::Unconfirmed,
+        ] {
+            assert_eq!(
+                session_progress(status, None, true, false),
+                Progress::Running
+            );
+        }
+        for reason in [
+            acp::StopReason::Cancelled,
+            acp::StopReason::Refusal,
+            acp::StopReason::MaxTurnRequests,
+            acp::StopReason::MaxTokens,
+        ] {
+            for status in [ConversationStatus::Idle, ConversationStatus::Error] {
+                let state = session_progress(status, Some(&reason), true, false);
+                assert_eq!(state, Progress::Stopped);
+                assert!(!state.resumable());
+            }
+        }
+        assert_eq!(
+            session_progress(ConversationStatus::Error, None, true, false),
+            Progress::Failed
+        );
+        assert_eq!(
+            session_progress(ConversationStatus::Idle, None, true, false),
+            Progress::Stopped
+        );
+        assert_eq!(
+            session_progress(ConversationStatus::Idle, None, false, false),
+            Progress::Running
+        );
+        let done = session_progress(
+            ConversationStatus::Idle,
+            Some(&acp::StopReason::EndTurn),
+            true,
+            false,
+        );
+        assert_eq!(done, Progress::Done);
+        assert!(!done.resumable());
+        assert!(!Progress::Failed.resumable());
+        assert!(Progress::Running.resumable() && Progress::Pending.resumable());
+    }
+
     #[gpui::test]
     async fn dispatch_options_send_each_agent_its_own_assignment(cx: &mut TestAppContext) {
         let (first, second, mut cx) = setup_workspaces(cx).await;
@@ -1015,7 +1731,6 @@ mod tests {
             });
             let _connection = set_stub_agent_connection(StubAgentConnection::new());
             let brief = Brief {
-                provider: "stub",
                 name: "Stub",
                 agent: "stub".into(),
                 instructions: role.into(),

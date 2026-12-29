@@ -8,16 +8,17 @@ use anyhow::{Context as _, Result, bail, ensure};
 use futures::io::{AsyncRead, AsyncReadExt as _};
 use util::command::{Stdio, new_command, new_std_command};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Target {
     pub root: PathBuf,
     pub branch: String,
     pub base: String,
-    git: PathBuf,
+    #[serde(skip)]
+    pub(super) git: PathBuf,
     common: PathBuf,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Worker {
     pub name: String,
     pub root: PathBuf,
@@ -164,6 +165,28 @@ impl Target {
             self.branch,
             self.base
         );
+        Ok(())
+    }
+
+    pub fn follow(&mut self, commits: &[String]) -> Result<()> {
+        let current = Self::capture(self.git.clone(), self.root.clone())?;
+        ensure!(
+            current.common == self.common && current.branch == self.branch,
+            "The target repository or branch changed while queued"
+        );
+        if current.base != self.base {
+            ensure!(
+                commits.contains(&current.base),
+                "Target HEAD moved outside this task's dependencies"
+            );
+            current.run(&["merge-base", "--is-ancestor", &self.base, &current.base])?;
+        }
+        for commit in commits {
+            current
+                .run(&["merge-base", "--is-ancestor", commit, &current.base])
+                .context("A required commit is missing from the target branch")?;
+        }
+        *self = current;
         Ok(())
     }
 
@@ -384,7 +407,18 @@ impl Preview {
         })
     }
 
-    pub fn merge(&self, goal: &str, report: &TestReport, script: &str) -> Result<String> {
+    #[cfg(test)]
+    fn merge(&self, goal: &str, report: &TestReport, script: &str) -> Result<String> {
+        self.merge_with_checkpoint(goal, report, script, |_| Ok(()))
+    }
+
+    pub fn merge_with_checkpoint(
+        &self,
+        goal: &str,
+        report: &TestReport,
+        script: &str,
+        checkpoint: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<String> {
         ensure!(
             report.passed && report.command == script && report.tested_tree == self.tree,
             "Run the current test command successfully first"
@@ -403,6 +437,7 @@ impl Preview {
             "The target has local changes. Commit or move them before merging."
         );
         let commit = target.run(&["commit-tree", &self.tree, "-p", &target.base, "-m", goal])?;
+        checkpoint(&commit)?;
         target.verify()?;
         target.run(&[
             "merge",
