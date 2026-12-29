@@ -22,6 +22,15 @@ pub(super) struct Target {
 pub(super) struct Worker {
     pub name: String,
     pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Repair>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Repair {
+    pub commit: String,
+    pub tree: String,
+    pub reason: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +55,7 @@ pub(super) struct TestReport {
     pub command: String,
     pub passed: bool,
     pub log: String,
+    pub failure: Option<String>,
 }
 
 const GIT_ENVIRONMENT: [&str; 6] = [
@@ -131,6 +141,47 @@ fn ensure_normal_checkout(binary: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 impl Target {
+    pub fn change_summary(&self, commit: &str) -> Result<String> {
+        ensure!(
+            [40, 64].contains(&commit.len()) && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Invalid upstream commit"
+        );
+        let stat = self.run(&[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat=110,80,12",
+            &format!("{commit}^"),
+            commit,
+            "--",
+        ])?;
+        Ok(util::truncate_and_trailoff(&stat, 1500))
+    }
+
+    pub fn suggested_tests(&self) -> Result<String> {
+        let entries = self.run(&["ls-tree", "--name-only", &self.base])?;
+        let contains = |name: &str| entries.lines().any(|entry| entry == name);
+        let mut commands = Vec::new();
+        if contains("Cargo.toml") {
+            commands.push(if contains("Cargo.lock") {
+                "cargo test --locked"
+            } else {
+                "cargo test"
+            });
+        }
+        if contains("go.mod") {
+            commands.push("go test ./...");
+        }
+        if contains("pyproject.toml") || contains("pytest.ini") || contains("setup.py") {
+            commands.push("python3 -m pytest");
+        }
+        if contains("CMakeLists.txt") {
+            commands.push("cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error");
+        }
+        Ok(commands.join(" && "))
+    }
+
     pub fn capture(git_binary: PathBuf, root: PathBuf) -> Result<Self> {
         let common = ensure_normal_checkout(&git_binary, &root)?;
         let branch = git(&git_binary, &root, &["symbolic-ref", "-q", "HEAD"])
@@ -206,7 +257,40 @@ impl Target {
         )?;
         self.run(&["merge-base", "--is-ancestor", &self.base, &head])
             .with_context(|| format!("{} no longer starts from the task base", worker.name))?;
+        if let Some(repair) = &worker.repair {
+            ensure!(
+                [40, 64].contains(&repair.commit.len())
+                    && repair.commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "Invalid repair base"
+            );
+            self.run(&["merge-base", "--is-ancestor", &repair.commit, &head])
+                .context("The repair checkout no longer contains the tested changes")?;
+            ensure!(
+                self.run(&["rev-parse", &format!("{}^{{tree}}", repair.commit)])? == repair.tree,
+                "The repair base changed"
+            );
+        }
         Ok(head)
+    }
+
+    pub fn verify_clean(&self, worker: &Worker, expected: &str) -> Result<()> {
+        ensure!(
+            self.verify_worker(worker)? == expected
+                && git(
+                    &self.git,
+                    &worker.root,
+                    &["rev-parse", "--abbrev-ref", "HEAD"]
+                )? == "HEAD"
+                && git(
+                    &self.git,
+                    &worker.root,
+                    &["status", "--porcelain", "--untracked-files=normal"]
+                )?
+                .is_empty(),
+            "Expected an unchanged detached worktree in {}",
+            worker.root.display()
+        );
+        Ok(())
     }
 
     fn snapshot(&self, worker: &Worker) -> Result<Snapshot> {
@@ -258,6 +342,18 @@ impl Target {
             let input = self
                 .snapshot(worker)
                 .with_context(|| format!("Reading {}", worker.name))?;
+            if let Some(repair) = &worker.repair {
+                // This checkout already contains all earlier assignments. A second merge
+                // against the task base would reapply their changes over the fix.
+                ensure!(
+                    tree == repair.tree,
+                    "An earlier assignment changed after diagnosis. Reconcile it with the repair worktree before continuing."
+                );
+                tree = input.tree.clone();
+                commit = self.preview_commit(&tree)?;
+                inputs.push(input);
+                continue;
+            }
             let contributor = self.preview_commit(&input.tree)?;
             // Synthetic siblings force a three-way merge against the original task base,
             // even when a provider has committed some or all of its work.
@@ -328,7 +424,7 @@ impl Target {
 }
 
 impl Preview {
-    fn verify(&self) -> Result<()> {
+    pub fn verify(&self) -> Result<()> {
         self.target.verify()?;
         for snapshot in &self.inputs {
             ensure!(
@@ -338,6 +434,43 @@ impl Preview {
             );
         }
         Ok(())
+    }
+
+    pub fn prepare_repair(&self, root: PathBuf) -> Result<Worker> {
+        self.verify()?;
+        let mut worker = Worker {
+            name: "Diagnosis".into(),
+            root,
+            repair: None,
+        };
+        self.target.verify_clean(&worker, &self.target.base)?;
+        git(
+            &self.target.git,
+            &worker.root,
+            &[
+                "checkout",
+                "--detach",
+                "--no-overwrite-ignore",
+                &self.commit,
+            ],
+        )?;
+        worker.repair = Some(Repair {
+            commit: self.commit.clone(),
+            tree: self.tree.clone(),
+            reason: String::new(),
+        });
+        self.target.verify_clean(&worker, &self.commit)?;
+        Ok(worker)
+    }
+
+    pub fn made_progress(&self) -> bool {
+        self.inputs.iter().all(|input| {
+            input
+                .worker
+                .repair
+                .as_ref()
+                .is_none_or(|repair| repair.tree != self.tree)
+        })
     }
 
     pub async fn test(&self, script: String) -> Result<TestReport> {
@@ -381,29 +514,32 @@ impl Preview {
         let (status, stdout, stderr) =
             futures::try_join!(child.status(), tail(stdout), tail(stderr))?;
         let mut log = format!("$ {script}\n{status}\n\n{stdout}\n{stderr}");
-        let mut passed = status.success();
-        if passed {
-            if run(&["rev-parse", "HEAD"])? != self.commit
-                || !run(&["status", "--porcelain", "--untracked-files=no"])?.is_empty()
-            {
-                log.push_str(
-                    "\nTests changed tracked files or HEAD in the test checkout. Merge blocked.",
-                );
-                passed = false;
-            }
-            if let Err(error) = self.verify() {
-                log.push_str(&format!("\n{error:#}"));
-                passed = false;
-            }
+        let mut valid = true;
+        if run(&["rev-parse", "HEAD"])? != self.commit
+            || !run(&["status", "--porcelain", "--untracked-files=no"])?.is_empty()
+        {
+            log.push_str(
+                "\nTests changed tracked files or HEAD in the test checkout. Merge blocked.",
+            );
+            valid = false;
         }
+        if let Err(error) = self.verify() {
+            log.push_str(&format!("\n{error:#}"));
+            valid = false;
+        }
+        let failure = match status.code() {
+            Some(1..=125) if valid => Some(format!("{status}\n{stdout}\n{stderr}")),
+            _ => None,
+        };
         temporary
             .close()
             .context("Could not remove the temporary test checkout")?;
         Ok(TestReport {
             tested_tree: self.tree.clone(),
             command: script,
-            passed,
+            passed: valid && status.success(),
             log,
+            failure,
         })
     }
 
@@ -479,17 +615,104 @@ async fn tail(mut reader: impl AsyncRead + Unpin) -> std::io::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::fs;
 
-    struct Fixture {
-        _directory: tempfile::TempDir,
-        target: Target,
-        workers: [Worker; 2],
+    #[cfg(unix)]
+    #[test]
+    fn repair_starts_from_the_failed_tree_and_stale_inputs_block_merge() -> Result<()> {
+        let fixture = fixture()?;
+        let target = &fixture.target;
+        let [first, second] = &fixture.workers;
+        fs::write(first.root.join("shared"), "incomplete\n")?;
+        fs::write(second.root.join("extra"), "companion\n")?;
+        let original = target.preview(&fixture.workers)?;
+        let command = "grep -q fixed shared && grep -q companion extra || { echo 'missing fix' >&2; exit 1; }";
+        let failed = gpui::block_on(original.test(command.into()))?;
+        assert!(!failed.passed);
+        let failure = failed.failure.as_deref().context("missing failure")?;
+        assert!(failure.contains("missing fix") && !failure.contains(command));
+        let root = fixture._directory.path().join("repair");
+        checked(
+            super::command(&target.git, &target.root)
+                .args(["worktree", "add", "--detach"])
+                .arg(&root)
+                .output()?,
+        )?;
+        let repair = original.prepare_repair(root.clone())?;
+        assert_eq!(fs::read_to_string(root.join("shared"))?, "incomplete\n");
+        assert_eq!(fs::read_to_string(root.join("extra"))?, "companion\n");
+        let mut workers = fixture.workers.to_vec();
+        workers.push(repair);
+        assert!(!target.preview(&workers)?.made_progress());
+        fs::write(root.join("shared"), "fixed\n")?;
+        let repaired = target.preview(&workers)?;
+        assert!(repaired.made_progress());
+        assert!(repaired.merge("Untested", &failed, command).is_err());
+        let passed = gpui::block_on(repaired.test(command.into()))?;
+        assert!(passed.passed && passed.failure.is_none(), "{}", passed.log);
+        fs::write(second.root.join("extra"), "new input\n")?;
+        assert!(target.preview(&workers).is_err());
+        assert!(repaired.merge("Stale", &passed, command).is_err());
+        assert_eq!(target.run(&["rev-parse", "HEAD"])?, target.base);
+        fs::write(second.root.join("extra"), "companion\n")?;
+        repaired.merge("Repair export", &passed, command)?;
+        assert_eq!(fs::read_to_string(target.root.join("shared"))?, "fixed\n");
+        assert_eq!(
+            fs::read_to_string(target.root.join("extra"))?,
+            "companion\n"
+        );
+        Ok(())
     }
 
-    fn fixture() -> Result<Fixture> {
+    #[cfg(unix)]
+    #[test]
+    fn changed_checkouts_and_command_errors_do_not_schedule_repairs() -> Result<()> {
+        let fixture = fixture()?;
+        let [first, _] = &fixture.workers;
+        fs::write(first.root.join("shared"), "change\n")?;
+        let preview = fixture.target.preview(&fixture.workers)?;
+        for script in ["echo changed >> shared; exit 1", "exit 126", "exit 127"] {
+            let report = gpui::block_on(preview.test(script.into()))?;
+            assert!(!report.passed && report.failure.is_none(), "{}", report.log);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_language_commands_only_use_committed_manifest_names() -> Result<()> {
+        let fixture = fixture()?;
+        let mut target = fixture.target;
+        for name in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "go.mod",
+            "CMakeLists.txt",
+            "pyproject.toml",
+        ] {
+            fs::write(target.root.join(name), "arbitrary project content")?;
+        }
+        assert!(target.suggested_tests()?.is_empty());
+        target.run(&["add", "."])?;
+        target.run(&["commit", "-m", "Add manifests"])?;
+        target.base = target.run(&["rev-parse", "HEAD"])?;
+        let suggestion = target.suggested_tests()?;
+        assert!(
+            suggestion
+                .starts_with("cargo test --locked && go test ./... && python3 -m pytest && cmake")
+        );
+        assert!(suggestion.contains("ctest") && !suggestion.contains("arbitrary"));
+        Ok(())
+    }
+
+    pub(in crate::agent_panel) struct Fixture {
+        _directory: tempfile::TempDir,
+        pub(in crate::agent_panel) target: Target,
+        pub(in crate::agent_panel) workers: [Worker; 2],
+    }
+
+    pub(in crate::agent_panel) fn fixture() -> Result<Fixture> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().join("root with spaces");
         fs::create_dir(&root)?;
@@ -506,6 +729,7 @@ mod tests {
         let workers = ["Codex", "Claude"].map(|name| Worker {
             root: directory.path().join(name),
             name: name.into(),
+            repair: None,
         });
         for worker in &workers {
             checked(

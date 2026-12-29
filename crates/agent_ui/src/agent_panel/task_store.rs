@@ -14,6 +14,8 @@ use super::{
     task_merge::{Target, Worker},
 };
 
+pub(super) const MAX_REPAIRS: usize = 2;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Dependency {
     pub id: Uuid,
@@ -125,6 +127,8 @@ pub(super) struct Record {
     pub goal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjustment: Option<String>,
     pub command: String,
     pub dependencies: Vec<Dependency>,
     pub roles: Vec<Role>,
@@ -144,6 +148,7 @@ impl Record {
             roles,
             goal,
             plan: None,
+            adjustment: None,
             command: String::new(),
             retry_limit: 0,
             dependencies: Vec::new(),
@@ -151,6 +156,17 @@ impl Record {
             merging: None,
             merged: None,
         }
+    }
+
+    pub fn repair_count(&self) -> usize {
+        self.roles
+            .iter()
+            .filter(|role| {
+                role.worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.repair.is_some())
+            })
+            .count()
     }
 
     pub fn dependency(&self) -> Dependency {
@@ -174,9 +190,27 @@ impl Record {
         );
         let mut providers = collections::HashSet::default();
         let mut paths = collections::HashSet::default();
+        let mut repairs = 0;
         for role in &self.roles {
             let (id, name) = role.provider()?;
-            ensure!(providers.insert(id), "Duplicate provider in task");
+            if let Some(repair) = role
+                .worker
+                .as_ref()
+                .and_then(|worker| worker.repair.as_ref())
+            {
+                repairs += 1;
+                ensure!(
+                    providers.contains(id)
+                        && repairs <= MAX_REPAIRS
+                        && !repair.reason.trim().is_empty(),
+                    "Invalid repair assignment"
+                );
+            } else {
+                ensure!(
+                    repairs == 0 && providers.insert(id),
+                    "Duplicate or misplaced provider in task"
+                );
+            }
             if let Some(worker) = &role.worker {
                 ensure!(
                     worker.root.is_absolute() && worker.name == name && paths.insert(&worker.root),
@@ -225,6 +259,24 @@ impl Record {
         Ok(())
     }
 
+    pub fn merged_changes(&self, store: &TaskStore) -> Result<Vec<String>> {
+        let mut changes = Vec::new();
+        for dependency in &self.dependencies {
+            let mut parent = store.read(dependency.id)?;
+            ensure!(
+                parent.dependency() == *dependency
+                    && self.plan.is_some()
+                    && parent.plan == self.plan,
+                "Upstream plan changed"
+            );
+            let commit = parent.merged.context("Upstream task has not merged")?;
+            parent.target.git = self.target.git.clone();
+            let stat = parent.target.change_summary(&commit)?;
+            changes.push(format!("{} at {commit}\n{stat}", dependency.label()));
+        }
+        Ok(changes)
+    }
+
     pub fn release(&mut self, store: &TaskStore) -> Result<bool> {
         if self.handoff.is_some() {
             self.target.verify()?;
@@ -235,7 +287,7 @@ impl Record {
         for dependency in &self.dependencies {
             let parent = store.read(dependency.id)?;
             ensure!(parent.dependency() == *dependency, "Upstream task changed");
-            let Some(commit) = parent.merged else {
+            let Some(commit) = &parent.merged else {
                 return Ok(false);
             };
             ensure!(
@@ -252,9 +304,10 @@ impl Record {
             }
             // A dependency can use a different provider. Keep its prompts and filesystem paths private.
             handoff.push(format!(
-                "{} on {} at {commit}",
+                "{} on {} at {commit} (tests passed, repair count {})",
                 dependency.label(),
-                dependency.branch
+                dependency.branch,
+                parent.repair_count()
             ));
         }
         self.target.follow(&local)?;
@@ -416,6 +469,91 @@ mod tests {
     use super::super::task_plan::{Destination, parse, prompt};
     use serde_json::json;
 
+    #[test]
+    fn replan_preserves_the_contract_and_only_revises_pending_assignments() -> Result<()> {
+        use super::super::task_plan::adjust;
+
+        let directory = tempfile::tempdir()?;
+        let mut records = parse("导入", &catalog(directory.path())?, &proposal().to_string())?;
+        let mut task = records.pop().context("pending step")?;
+        let original = task.clone();
+        for invalid in [
+            json!({"action":"revise","reason":"new","assignments":[]}),
+            json!({"action":"revise","reason":"new","assignments":[{"agent":"Codex","instructions":"install"}]}),
+            json!({"action":"keep","reason":"ok","command":"echo changed"}),
+            json!({"action":"pause","reason":"Need approval"}),
+        ] {
+            assert!(adjust(&mut task, &invalid.to_string()).is_err());
+            assert_eq!(task, original);
+        }
+        let reply = json!({"action":"revise","reason":"接口返回了空数组","assignments":[{"agent":"Claude Code","instructions":"补充空数组测试"}]}).to_string();
+        adjust(&mut task, &reply)?;
+        assert_eq!(task.dependencies, original.dependencies);
+        assert_eq!(task.target, original.target);
+        assert!(
+            task.adjustment
+                .as_deref()
+                .is_some_and(|reason| reason.contains("空数组"))
+        );
+        let role = task.roles.first_mut().context("missing agent")?;
+        assert_eq!(role.instructions, "补充空数组测试");
+        role.start(false)?;
+        assert!(adjust(&mut task, &reply).is_err());
+        assert!(adjust(records.first_mut().context("root")?, &reply).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn diagnosis_filters_output_and_can_only_append_bounded_repairs_to_the_team() -> Result<()> {
+        use super::super::{
+            task_merge::Repair,
+            task_plan::{Feedback, feedback_prompt, repair},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let mut record = task(&directory.path().join("main"), "Export")?;
+        record.command = "echo private-command".into();
+        let output = format!(
+            "{}\nAPI_KEY=private-value\nAuthorization: Bearer private-value\nmissing header",
+            "出错\n".repeat(3000)
+        );
+        let prompt = feedback_prompt(&record, Feedback::Failure(&output))?;
+        assert!(prompt.contains("missing header") && prompt.contains("[redacted]"));
+        assert!(!prompt.contains("private-value") && !prompt.contains("private-command"));
+        assert!(prompt.len() < 9000);
+        for invalid in [
+            json!({"action":"repair","reason":"test","agent":"Antigravity","instructions":"fix"}),
+            json!({"action":"repair","reason":"test","agent":"Codex","instructions":"fix","command":"true"}),
+            json!({"action":"pause","reason":"Credentials required"}),
+            json!({"action":"keep","reason":"ok"}),
+        ] {
+            assert!(repair(&record, &invalid.to_string()).is_err());
+        }
+        let legacy = serde_json::to_string(&record)?;
+        assert!(!legacy.contains("adjustment") && !legacy.contains("automation"));
+        let restored: Record = serde_json::from_str(&legacy)?;
+        restored.validate()?;
+        assert!(restored.adjustment.is_none() && restored.repair_count() == 0);
+        let decision = json!({"action":"repair","reason":"missing header","agent":"Codex","instructions":"Add the header."});
+        for attempt in 1..=MAX_REPAIRS + 1 {
+            let (mut fix, reason) = repair(&record, &decision.to_string())?;
+            assert!(fix.instructions.contains("Add the header."));
+            fix.worker = Some(Worker {
+                root: directory.path().join(attempt.to_string()),
+                name: "Codex".into(),
+                repair: Some(Repair {
+                    commit: record.target.base.clone(),
+                    tree: "a".repeat(40),
+                    reason,
+                }),
+            });
+            record.roles.push(fix);
+            assert_eq!(record.repair_count(), attempt);
+            assert_eq!(record.validate().is_ok(), attempt <= MAX_REPAIRS);
+        }
+        Ok(())
+    }
+
     fn proposal() -> serde_json::Value {
         json!({"tasks":[
             {"id":3,"repo":1,"title":"集成测试","after":[2],
@@ -475,10 +613,12 @@ mod tests {
         assert!(!pending.release(&store)?);
         for (record, lease) in saved.iter_mut().take(2) {
             assert!(record.release(&store)?);
-            git(
-                &record.target.root,
-                &["commit", "--allow-empty", "-m", &record.goal],
+            fs::write(
+                record.target.root.join("contract.json"),
+                "private file contents",
             )?;
+            git(&record.target.root, &["add", "contract.json"])?;
+            git(&record.target.root, &["commit", "-m", &record.goal])?;
             record.merged = Some(git(&record.target.root, &["rev-parse", "HEAD"])?);
             lease.save(record)?;
         }
@@ -490,7 +630,15 @@ mod tests {
             git(&pending.target.root, &["rev-parse", "HEAD"])?
         );
         assert_eq!(pending.plan.as_ref().context("plan")?.requirement, goal);
+        let summaries = pending.merged_changes(&store)?;
+        assert_eq!(summaries.len(), 2);
+        for summary in &summaries {
+            assert!(summary.contains("contract.json"));
+            assert!(!summary.contains("private file contents"));
+            assert!(!summary.contains(&directory.path().display().to_string()));
+        }
         let handoff = pending.handoff.context("handoff")?;
+        assert!(!handoff.contains("contract.json"));
         assert!(
             handoff.contains("导入接口") && handoff.contains("客户端") && !handoff.contains(goal)
         );
@@ -613,6 +761,7 @@ mod tests {
             target: Target::capture("git".into(), root.to_owned())?,
             goal: goal.into(),
             plan: None,
+            adjustment: None,
             command: "echo passed".into(),
             dependencies: Vec::new(),
             roles: vec![role()],
@@ -662,6 +811,7 @@ mod tests {
         role.worker = Some(Worker {
             name: "Codex".into(),
             root: directory.path().join("worker"),
+            repair: None,
         });
         role.start(false)?;
         role.session = Some("session-id".into());

@@ -3,7 +3,7 @@
 
 # Relay
 
-Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. In version 0.6, Task Planner turns one requirement into a set of assignments and dependencies. Review the plan, start it and track progress across repositories.
+Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. In version 0.7, Task Planner can test combined changes, ask agents to diagnose and repair failures, and update pending assignments after upstream merges. You choose whether passing changes merge locally.
 
 ## 本地使用
 
@@ -17,16 +17,31 @@ Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for wor
 
 直接写入的快照只保留在本次加载的会话中。历史会话能展示哪些改动取决于适配器重新提供的记录。仅通过终端写入且没有上报的修改请在 Git 面板检查。只有补丁、缺少原文或新增的文件只提供预览。跨仓库恢复会打开来源项目。文件有后续变化或未保存编辑时，Relay 会停止恢复。
 
-### V0.6 从一句需求开始
+### V0.7 从一句需求开始
 
 1. 打开 **View → Task Planner**，或从 **Agent Workbench** 点 **Task Planner**。如果已经有计划，点 **New plan**。在 **Requirement** 输入需求，例如「给服务端添加 CSV 导出接口，客户端接入并补上空结果测试」。
 2. 默认选中当前符合条件的仓库。跨仓库时，先用工作台添加项目，再点选参与的仓库。第一项是主仓库 **Primary**。在 **Plan with** 选择已安装的 Codex、Claude Code 或 Antigravity，点 **Generate plan**。单仓库可直接用默认选项。
 3. 规划 Agent 会收到需求、所选仓库名、分支名及各仓库可用的 Agent 名称。Relay 为它在主仓库创建独立的 Worktree，并要求只读查看和返回计划。实际权限由适配器控制。需要登录或回复时可点 **Open planner chat** 或对应状态，处理后回到原来的规划标签页。
-4. 查看每项任务的目标仓库、分支、分工与前置任务。要修改需求并重新规划，点 **Change requirement**。可以按需开启自动重试。点 **Start plan** 后，Relay 保存整组任务并分派当前能开始的工作。规划和执行都会调用所选服务，可能产生费用。
-5. 进度页分别显示完成的分工和已合并的任务。点 Agent 状态进入会话，点 **Open task** 检查冲突、测试并确认合并。独立仓库可以并行，同仓库的并行分工使用各自的 Worktree，一起测试和合并。同一仓库的不同任务按顺序合并，所有前置任务都合并后，下游才会自动启动。
+4. 查看每项任务的目标仓库、分支、分工与前置任务。要修改需求并重新规划，点 **Change requirement**。在 **Execution** 选择执行方式。使用自动化时，先核对每个仓库的测试命令。点 **Start plan** 后，按提示确认授权，Relay 会保存任务并分派当前能开始的工作。规划和执行都会调用所选服务，可能产生费用。
+5. 进度页分别显示完成的分工和已合并的任务。点 Agent 状态进入会话，点 **Open task** 查看冲突路径、测试输出和合并结果。独立仓库可以并行，同仓库的并行分工使用各自的 Worktree，一起测试和合并。同一仓库的不同任务按顺序合并，所有前置任务都合并后，下游才会自动启动。
 6. 重启后重新打开任一参与任务的仓库，在 **Task Planner** 选择历史计划。缺少项目时点 **Open repository**，再点 **Resume plan** 继续。已完成的分工会跳过，之前失败或停止的分工需要手动 **Retry**。继续前请检查外部操作，合并前重新审阅并测试。
 
-每份计划最多 12 项任务、24 份分工。循环依赖、未知的仓库或 Agent、额外的命令字段和格式错误都会阻止分派。可修改需求或更换规划 Agent 再试。每个执行 Agent 收到本任务的标题、自己的分工和前置合并信息。规划结果可能引用原需求中的内容，分派前请确认可以共享。已启动计划的原始需求和步骤随任务保存在本机，未启动的草稿不会跨重启保留。请勿填写密钥。
+初始计划最多 12 项任务、24 份分工。循环依赖、未知的仓库或 Agent、额外的命令字段和格式错误都会阻止分派。可修改需求或更换规划 Agent 再试。每个执行 Agent 收到本任务的标题、自己的分工和前置合并信息。规划结果可能引用原需求中的内容，分派前请确认可以共享。已启动计划的原始需求和步骤随任务保存在本机，未启动的草稿不会跨重启保留。请勿填写密钥。
+
+### 选择自动化程度
+
+| Execution | 分工完成后 | 合并 |
+| --- | --- | --- |
+| **Manual**（默认） | 手动检查冲突、运行测试 | 逐项确认 |
+| **Test & repair** | 自动检查冲突、测试、诊断和修复 | 逐项确认 |
+| **Test, repair & merge** | 同上 | 测试通过且目标干净时自动在本地合并，继续下游任务 |
+
+如果希望只在需要判断时介入，选择 **Test, repair & merge**。Relay 依据仓库根目录已提交的 Cargo、Go、Python、CMake 项目文件建议命令。请按实际项目修改，例如 `cargo test --locked -p api && python3 -m pytest`。测试会在临时副本里以你的本机权限运行 Agent 改过的代码。只授权可信项目，确认测试命令覆盖必要检查。合并跳过提交钩子，Relay 不会自动推送。
+
+- **调整分工**。前置任务合并后，下游任务的首位 Agent 会根据当前代码、前置提交、修复次数和跨仓库文件变更统计，决定保留分工、修改尚未执行的指令或暂停。目标、依赖关系、参与者、分支和测试命令保持不变。
+- **修复失败**。测试失败时，首位 Agent 会在包含全部分工的独立 Worktree 检查失败现场，选择本任务的一名 Agent 修复。Relay 重新检查并运行原命令。进度页会列出修复原因和新增分工。每项任务最多追加两次修复，单次自动测试限时 30 分钟。修复后仍失败且代码没有变化、工作目录被改动、环境异常或次数耗尽时，打开任务查看 **Output**。
+- **接手处理**。遇到审批、登录或提问，点 Agent 状态或 **Inbox**。冲突会阻止相关任务及其下游合并。处理后可在 **Open task** 中重新授权自动化或手动检查。**Stop automation** 停止该任务的自动化。多项任务启用自动化时可点 **Stop all automation**。已经分派的 Agent 和已经开始的合并会继续执行。
+- **授权范围**。分工指令、前置任务的文件名和改动行数、经过截短和过滤的失败日志可能发给参与的 Agent。过滤无法保证去除所有敏感信息。诊断、重排和修复会新建会话，可能产生费用。任务记录保留指令、变更原因和测试命令。自动化授权只在本次运行有效，重启后需要在恢复的任务中重新授权。
 
 ### 手动分工与合并
 
@@ -40,7 +55,7 @@ Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for wor
 
 - **串联多个仓库**。先在 **Agent Workbench** 添加服务端和客户端仓库。分派服务端任务后，在客户端点 **New task**，在 **Start after merge** 选中服务端任务，点 **Queue task**。可同时选择多个未合并的前置任务。等待时可点 **Pause queue** 暂停。
 - **自动放行**。所有前置任务经测试并确认合并后，下游才会创建 Worktree 并分派。相同仓库的后续任务会跟进同一分支的前置提交。不同仓库各自保留测试、审批和合并步骤。下游 Agent 会收到选中任务的标题、仓库名、分支和提交号，请先检查这些信息是否适合共享。
-- **失败重试**。分派前选择 **Automatic retries per agent**，默认关闭，可选 1 次或 2 次。Agent 报错后分别等待 2 秒、4 秒再试。每次重试在原 Worktree 新建会话，可能产生额外费用。审批、登录和等待回复需要你处理。取消、拒绝或用完次数后，若要继续，请先核对原因，再点 **Retry**。测试命令、合并和推送不会自动重试。
+- **失败重试**。分派前选择 **Automatic retries per agent**，默认关闭，可选 1 次或 2 次。Agent 报错后分别等待 2 秒、4 秒再试。每次重试在原 Worktree 新建会话，可能产生额外费用。审批、登录和等待回复需要你处理。取消、拒绝或用完次数后，若要继续，请先核对原因，再点 **Retry**。此设置只控制 Agent 会话报错后的重试。测试失败后的修复由 **Execution** 控制。
 - **重启续做**。重新打开原仓库，从 **Agent Workbench** 选择任务，点 **Resume task**。Relay 重新检查分支、提交、Worktree 和信任状态，已记录完成的分工不会重新发送。中断的分工会使用原目录中的现有改动继续，必要时新建会话。请先检查可能仍在外部运行的操作。逐个恢复要继续的任务，重新审阅和测试后再合并。
 
 从 V0.5 起，分派或排队时开始保存任务。任务 JSON 位于 Relay 数据目录的 `relay-tasks` 子目录，包含目标、分工、路径、会话标识、依赖、尝试次数和测试命令。请勿在输入框中填写密钥。删除或移动工作目录会影响恢复。尚未分派的草稿和 V0.4 的内存任务无法跨重启恢复。
@@ -71,11 +86,23 @@ Choose **View → Task Planner** or run **agent: open task planner**. Enter a re
 
 Choose an installed planner under **Plan with** and select **Generate plan**. Relay sends the requirement, selected repository names, branches and available agent names to that agent. It asks the planner to inspect a separate checkout of the primary repository read-only. The adapter controls actual permissions. Planning and execution may incur provider charges. Review requests in the planner conversation and return to the original planner tab.
 
-Review the proposed assignments, branches and dependencies. **Change requirement** lets you revise the request and regenerate. Plans can contain up to 12 tasks and 24 assignments. Invalid replies, cycles, unavailable providers, unknown repositories and unexpected fields block dispatch. Each worker receives its task title, its own instructions and merged prerequisite references. Check what each provider will receive before you select **Start plan**.
+Review the proposed assignments, branches and dependencies. **Change requirement** lets you revise the request and regenerate. Initial plans can contain up to 12 tasks and 24 assignments. Invalid replies, cycles, unavailable providers, unknown repositories and unexpected fields block dispatch. Each worker receives its task title, its own instructions and merged prerequisite references. Check what each provider will receive before you select **Start plan**.
 
 Tasks in separate repositories can run in parallel. Assignments in one task use separate worktrees and merge together. Relay orders tasks on the same target so each starts from the previous merge. The dashboard tracks completed assignments separately from merged tasks. Select an agent status for its conversation or **Open task** for review, tests and local merge confirmation. Dependent tasks start only after all their prerequisites merge.
 
 After restart, reopen a participating repository, select the saved plan, use **Open repository** for any missing projects and select **Resume plan**. Completed assignments are skipped. Stopped and failed assignments still need **Retry**. Started plans store the original requirement and steps in local task records. Keep secrets out of these fields. Draft plans do not survive a restart.
+
+### Choose how the plan runs
+
+**Manual** is the default. Choose **Test & repair** to check conflicts, run tests and repair failures automatically while confirming each local merge. Choose **Test, repair & merge** to also merge each tested result into its clean local target and release dependent tasks. Relay skips commit hooks and never pushes these commits.
+
+Review the command for every repository before starting. Relay suggests commands from committed Cargo, Go, Python and CMake project files at the root. Include any required checks. Tests run on agent-written code in a temporary checkout with your local permissions. Only approve trusted projects and commands. Each automatic test run has a 30-minute limit.
+
+After prerequisites merge, the first agent assigned to a dependent task reviews the current checkout and upstream results. It may keep or revise the pending assignments or request review. The goal, team, dependency graph, repositories, branches and commands stay fixed. For a test failure, the first agent inspects the failing combined snapshot and selects a team member to repair it in a fresh worktree. Relay rechecks the result and reruns the approved command. Each task can add up to two repairs. A repeated failing tree, stale inputs, a conflict or an exhausted repair budget stops automation for that task.
+
+Select an agent status or **Inbox** for approvals, login or questions. **Open task** shows the test output and combined changes. After resolving a conflict you can approve automation again from the task. **Stop automation** applies to one task. **Stop all automation** appears when several tasks are automated. Assigned workers and merges already in progress continue.
+
+The task's first agent may receive its team's instructions, upstream file names and change counts across repositories, and a filtered excerpt of failing output. Filtering may miss secrets. Additional sessions can incur charges. Task records retain the revised instructions, reasons and test commands. Automation approval expires on restart. Resume a task and approve its command again to re-enable automation.
 
 ## Use Task & Merge Center
 
@@ -90,7 +117,7 @@ Open a trusted local Git root on a branch with an initial commit. Use Git 2.38 o
 
 Use **New task** in any open repository and select one or more unfinished tasks under **Start after merge**. **Queue task** waits for all selected merges. You can pause the queue while it waits. The downstream agents receive each selected task's title, repository name, branch and commit ID. Tasks on the same branch follow their prerequisites' commits. Each repository keeps its own review, tests and merge confirmation.
 
-Choose **Automatic retries per agent** before dispatch. The default is off. One or two retries start new sessions in the same worktree after two and four seconds. Agent usage may incur charges. Login, approvals and questions still require input. Test commands and merges always require user action.
+Choose **Automatic retries per agent** before dispatch. The default is off. One or two retries start new sessions in the same worktree after two and four seconds. Agent usage may incur charges. Login, approvals and questions still require input. This setting controls session failures. The execution mode controls repairs after test failures.
 
 After a restart, reopen the original project and select its task in **Agent Workbench**. Click **Resume task** to restart a queue or reopen its worktrees. Relay skips completed assignments and continues interrupted ones from saved files, starting a new conversation if needed. Inspect failed or stopped assignments before selecting **Retry**. Verify any external side effects before resuming. Review and test again before merging.
 

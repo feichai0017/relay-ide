@@ -21,7 +21,7 @@ use workspace::{
 use super::{
     AgentPanel, AgentPanelEvent, CreateThreadOptions,
     agent_hub::{PROVIDERS, installed_provider},
-    agent_task::{AgentTask, adapter, checked_root, input, progress},
+    agent_task::{AgentTask, Mode, adapter, checked_root, input, progress},
     agent_workbench::{
         AgentWorkbench, add_repository, create_isolated_workspace, owner_in_window,
         source_repository, visit_conversation,
@@ -33,6 +33,80 @@ use super::{
 use crate::{
     AgentInitialContent, AgentThreadSource, ConversationView, conversation_view::ConversationStatus,
 };
+
+pub(super) async fn planning_turn<T: 'static>(
+    this: &WeakEntity<T>,
+    owner: WeakEntity<Workspace>,
+    root: PathBuf,
+    provider: (&'static str, &'static str),
+    title: String,
+    prompt: String,
+    connected: fn(&mut T, WeakEntity<Workspace>, Entity<ConversationView>),
+    cx: &mut AsyncWindowContext,
+) -> Result<String> {
+    let (sender, receiver) = async_channel::bounded(1);
+    let (view, _watch) = this.update_in(cx, |this, window, cx| {
+        let (_, workspace) = owner_in_window(&owner, window, cx)?;
+        ensure!(
+            checked_root(&owner, window, cx)? == root,
+            "Planning checkout changed"
+        );
+        let agent = adapter(&owner, provider, window, cx)?;
+        let panel = workspace
+            .read(cx)
+            .panel::<AgentPanel>(cx)
+            .context("Agent panel unavailable")?;
+        let view = panel
+            .update(cx, |panel, cx| {
+                let id = panel.create_thread_with_options(
+                    CreateThreadOptions {
+                        title: Some(title.into()),
+                        agent: Some(agent.into()),
+                        work_dirs: Some(PathList::new(&[root])),
+                        initial_content: Some(AgentInitialContent::ContentBlock {
+                            blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(prompt))],
+                            auto_submit: true,
+                        }),
+                        ..Default::default()
+                    },
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+                cx.notify();
+                panel.retained_threads().get(&id).cloned()
+            })
+            .context("Could not open a planning session")?;
+        let watch = cx.observe(&view, move |_, _, cx| {
+            if let Err(async_channel::TrySendError::Closed(())) = sender.try_send(()) {
+                log::debug!("Planner stopped waiting");
+            }
+            cx.notify();
+        });
+        connected(this, owner, view.clone());
+        cx.notify();
+        anyhow::Ok((view, watch))
+    })??;
+    loop {
+        let response = view.read_with(cx, |view, cx| match progress(view, cx) {
+            Progress::Failed => {
+                anyhow::bail!("Planner failed. Open its conversation for details.")
+            }
+            Progress::Stopped => {
+                anyhow::bail!("Planner stopped before returning a complete plan.")
+            }
+            Progress::Done => {
+                let thread = view.root_thread(cx).context("Planner disconnected")?;
+                Ok(Some(task_plan::reply(thread.read(cx))?))
+            }
+            _ => Ok(None),
+        })?;
+        if let Some(response) = response {
+            return Ok(response);
+        }
+        receiver.recv().await?;
+    }
+}
 
 #[derive(Clone)]
 struct Source {
@@ -102,7 +176,7 @@ fn repo_name(root: &Path) -> String {
         .into_owned()
 }
 
-fn conversation_button(
+pub(super) fn conversation_button(
     id: String,
     label: &'static str,
     color: Color,
@@ -138,6 +212,8 @@ pub(super) struct AgentPlan {
     repositories: Option<Vec<PathBuf>>,
     planner: Option<&'static str>,
     retries: u8,
+    mode: Mode,
+    commands: Vec<(PathBuf, Entity<Editor>)>,
     conversation: Option<(WeakEntity<Workspace>, Entity<ConversationView>)>,
     proposal: Vec<Record>,
     busy: Option<Operation>,
@@ -181,6 +257,8 @@ impl AgentPlan {
             repositories: None,
             planner: None,
             retries: 0,
+            mode: Mode::Manual,
+            commands: Vec::new(),
             conversation: None,
             proposal: Vec::new(),
             job: None,
@@ -246,6 +324,8 @@ impl AgentPlan {
 
     fn edit(&mut self, cx: &mut Context<Self>) {
         self.proposal.clear();
+        self.mode = Mode::Manual;
+        self.commands.clear();
         self.error = None;
         self.lock(false, cx);
         cx.notify();
@@ -271,10 +351,26 @@ impl AgentPlan {
         self.lock(true, cx);
         self.job = Some(cx.spawn_in(window, async move |this, cx| {
             let result = Self::request_plan(&this, sources, requirement, planner, cx).await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 match result {
-                    Ok(records) => this.proposal = records,
+                    Ok(records) => {
+                        for record in &records {
+                            if this
+                                .commands
+                                .iter()
+                                .any(|(root, _)| *root == record.target.root)
+                            {
+                                continue;
+                            }
+                            let field = input("Enter a trusted test command", 1, window, cx);
+                            field.update(cx, |field, cx| {
+                                field.set_text(record.command.clone(), window, cx)
+                            });
+                            this.commands.push((record.target.root.clone(), field));
+                        }
+                        this.proposal = records;
+                    }
                     Err(error) => {
                         this.error = Some(format!("{error:#}"));
                         this.lock(false, cx);
@@ -317,6 +413,7 @@ impl AgentPlan {
             let worker = super::task_merge::Worker {
                 name: "Planner".into(),
                 root: checkout,
+                repair: None,
             };
             ensure!(
                 target.verify_worker(&worker)? == target.base,
@@ -325,68 +422,37 @@ impl AgentPlan {
             anyhow::Ok(())
         })
         .await?;
-        let (sender, receiver) = async_channel::bounded(1);
-        let (view, _watch) = this.update_in(cx, |this, window, cx| {
-            let agent = adapter(&owner, (provider, planner), window, cx)?;
-            let panel = workspace
-                .read(cx)
-                .panel::<AgentPanel>(cx)
-                .context("Agent panel unavailable")?;
-            let view = panel
-                .update(cx, |panel, cx| {
-                    let id = panel.create_thread_with_options(
-                        CreateThreadOptions {
-                            title: Some(
-                                format!("Plan · {}", truncate_and_trailoff(&requirement, 50))
-                                    .into(),
-                            ),
-                            agent: Some(agent.into()),
-                            work_dirs: Some(PathList::new(&[root])),
-                            initial_content: Some(AgentInitialContent::ContentBlock {
-                                blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
-                                    prompt,
-                                ))],
-                                auto_submit: true,
-                            }),
-                            ..Default::default()
-                        },
-                        AgentThreadSource::AgentPanel,
-                        window,
-                        cx,
-                    );
-                    cx.notify();
-                    panel.retained_threads().get(&id).cloned()
-                })
-                .context("Could not open a planning session")?;
-            let watch = cx.observe(&view, move |_, _, cx| {
-                if let Err(async_channel::TrySendError::Closed(())) = sender.try_send(()) {
-                    log::debug!("Planner stopped waiting");
+        let response = planning_turn(
+            this,
+            owner,
+            root,
+            (provider, planner),
+            format!("Plan · {}", truncate_and_trailoff(&requirement, 50)),
+            prompt,
+            |this, owner, view| this.conversation = Some((owner, view)),
+            cx,
+        )
+        .await?;
+        let mut records = task_plan::parse(&requirement, &destinations, &response)?;
+        Ok(cx
+            .background_spawn(async move {
+                let mut commands = HashMap::default();
+                for record in &mut records {
+                    let suggestion =
+                        commands
+                            .entry(record.target.root.clone())
+                            .or_insert_with(|| {
+                                record
+                                    .target
+                                    .suggested_tests()
+                                    .log_err()
+                                    .unwrap_or_default()
+                            });
+                    record.command = suggestion.clone();
                 }
-                cx.notify();
-            });
-            this.conversation = Some((owner, view.clone()));
-            cx.notify();
-            anyhow::Ok((view, watch))
-        })??;
-        loop {
-            let response = view.read_with(cx, |view, cx| match progress(view, cx) {
-                Progress::Failed => {
-                    anyhow::bail!("Planner failed. Open its conversation for details.")
-                }
-                Progress::Stopped => {
-                    anyhow::bail!("Planner stopped before returning a complete plan.")
-                }
-                Progress::Done => {
-                    let thread = view.root_thread(cx).context("Planner disconnected")?;
-                    Ok(Some(task_plan::reply(thread.read(cx))?))
-                }
-                _ => Ok(None),
-            })?;
-            if let Some(response) = response {
-                return task_plan::parse(&requirement, &destinations, &response);
-            }
-            receiver.recv().await?;
-        }
+                records
+            })
+            .await)
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -408,17 +474,31 @@ impl AgentPlan {
             return;
         }
         let mut records = self.proposal.clone();
+        let mode = self.mode;
         for record in &mut records {
             record.retry_limit = self.retries;
+            record.command = self
+                .commands
+                .iter()
+                .find(|(root, _)| mode != Mode::Manual && *root == record.target.root)
+                .map(|(_, field)| field.read(cx).text(cx).trim().to_string())
+                .unwrap_or_default();
+        }
+        for (_, command) in &self.commands {
+            command.update(cx, |editor, _| editor.set_read_only(true));
         }
         self.error = None;
         self.busy = Some(Operation::Start);
         self.job = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = Self::dispatch(records, cx).await;
+            let result = Self::dispatch(records, mode, cx).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = None;
+                for (_, command) in &this.commands {
+                    command.update(cx, |editor, _| editor.set_read_only(false));
+                }
                 match result {
-                    Ok(id) => {
+                    Ok(None) => {}
+                    Ok(Some(id)) => {
                         this.edit(cx);
                         this.conversation = None;
                         this.repositories = None;
@@ -436,7 +516,14 @@ impl AgentPlan {
         cx.notify();
     }
 
-    async fn dispatch(records: Vec<Record>, cx: &mut AsyncWindowContext) -> Result<Uuid> {
+    async fn dispatch(
+        records: Vec<Record>,
+        mode: Mode,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<Option<Uuid>> {
+        if !mode.confirm(&records, cx).await? {
+            return Ok(None);
+        }
         let id = records.first().context("Empty plan")?.id;
         let owners = cx.update(|window, cx| {
             let projects = window
@@ -485,9 +572,9 @@ impl AgentPlan {
         cx.update(|window, cx| {
             for (record, lease) in saved {
                 let (owner, panel) = owners.get(&record.id).context("Missing task owner")?;
-                AgentTask::start_planned(owner.clone(), panel, record, lease, window, cx);
+                AgentTask::start_planned(owner.clone(), panel, record, lease, mode, window, cx);
             }
-            anyhow::Ok(id)
+            anyhow::Ok(Some(id))
         })?
     }
 
@@ -665,6 +752,25 @@ impl AgentPlan {
                     Self::render_step(index, plan, record, None, cx)
                 }))
                 .child(h_flex().gap_1().flex_wrap()
+                    .child(Label::new("Execution").size(LabelSize::Small))
+                    .children([Mode::Manual, Mode::Verify, Mode::Merge].into_iter().map(|mode| {
+                        Button::new(format!("execution-{}", mode.label()), mode.label())
+                            .disabled(busy).toggle_state(self.mode == mode)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mode = mode;
+                                this.error = None;
+                                cx.notify();
+                            }))
+                    })))
+                .when(self.mode != Mode::Manual, |body| {
+                    body.child(Label::new("Review each local command. The first agent on each task can revise downstream work and diagnose failed tests. Conflicts and approvals pause execution.")
+                        .size(LabelSize::Small).color(Color::Muted))
+                    .children(self.commands.iter().map(|(root, field)| {
+                        v_flex().gap_1().child(Label::new(format!("Test command · {}", root.display())).size(LabelSize::Small))
+                            .child(AgentTask::field(field, cx))
+                    }))
+                })
+                .child(h_flex().gap_1().flex_wrap()
                     .child(Label::new("Automatic retries per agent").size(LabelSize::Small))
                     .children([0,1,2].into_iter().map(|limit| {
                         Button::new(format!("plan-retries-{limit}"), if limit == 0 { "Off".into() } else { limit.to_string() })
@@ -735,9 +841,20 @@ impl AgentPlan {
         let status = task.map(|task| task.read(cx).status(cx));
         let assignments = record.roles.iter().enumerate().map(|(role_index, role)| {
             let name = role.provider().map(|(_, name)| name).unwrap_or("Unknown");
+            let is_repair = role
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.repair.is_some());
             let mut row = h_flex()
                 .gap_2()
-                .child(Label::new(name).color(Color::Accent).size(LabelSize::Small));
+                .child(Label::new(name).color(Color::Accent).size(LabelSize::Small))
+                .when(is_repair, |row| {
+                    row.child(
+                        Label::new("Repair")
+                            .color(Color::Warning)
+                            .size(LabelSize::Small),
+                    )
+                });
             if let Some(task) = task {
                 let view = task.read(cx).role_view(role_index);
                 if role.attempts > 0 {
@@ -813,6 +930,10 @@ impl AgentPlan {
             .when_some(status, |card, (label, color)| {
                 card.child(Label::new(label).color(color))
             })
+            .when_some(task, |card, task| {
+                card.child(task.read(cx).automation_controls(task.downgrade(), cx))
+            })
+            .child(AgentTask::decisions(record))
             .children(assignments)
             .into_any_element()
     }
@@ -848,6 +969,7 @@ impl AgentPlan {
         let mut finished = 0;
         let mut merged = 0;
         let mut resume = Vec::new();
+        let mut automated = Vec::new();
         let mut cards = Vec::new();
         let mut missing = 0;
         for (index, step) in plan.steps.iter().enumerate() {
@@ -862,6 +984,9 @@ impl AgentPlan {
                     .filter(|role| role.progress == Progress::Done)
                     .count();
                 merged += usize::from(record.merged.is_some());
+                if task.read(cx).automation_mode().is_some() {
+                    automated.push(task.downgrade());
+                }
                 if task.read(cx).can_resume() {
                     resume.push(task.downgrade());
                 }
@@ -916,6 +1041,15 @@ impl AgentPlan {
                     .child(Self::meter("assignments-done", "assignments done", finished, assignments, cx))
                     .child(Self::meter("plan-merged", "tasks merged", merged, total, cx)))
                 .when(missing > 0, |row| row.child(Label::new(format!("{} of {total} tasks loaded. Open missing repositories to see full progress.", total - missing)).color(Color::Warning)))
+                .when(automated.len() > 1, |row| {
+                    row.child(Button::new("stop-plan-automation", "Stop all automation")
+                        .tooltip(Tooltip::text("Stop automatic planning, tests and merges for this plan. Assigned workers and merges in progress keep running."))
+                        .on_click(move |_, window, cx| {
+                            for task in &automated {
+                                task.update(cx, |task, cx| task.stop_automation(window, cx)).log_err();
+                            }
+                        }))
+                })
                 .when(!resume.is_empty() && missing == 0, |row| {
                     row.child(Button::new("resume-plan", format!("Resume plan ({})", resume.len()))
                         .style(ButtonStyle::Filled)
@@ -926,7 +1060,7 @@ impl AgentPlan {
                             }
                         }))
                 }))
-            .when(merged < total, |body| body.child(Label::new("Open a task to check conflicts, run tests and confirm its local merge. Select an agent's status to review requests.")
+            .when(merged < total, |body| body.child(Label::new("Select an agent's status to review requests. Open a task to inspect test output, resolve conflicts or merge manually.")
                 .color(Color::Muted).size(LabelSize::Small)))
             .children(cards).into_any_element()
     }

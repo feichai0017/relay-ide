@@ -1,3 +1,7 @@
+mod automation;
+
+use automation::Automation;
+pub(super) use automation::Mode;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,14 +27,15 @@ use workspace::{
 use super::{
     AgentPanel, CreateThreadOptions,
     agent_hub::{PROVIDERS, installed_provider},
-    agent_plan::AgentPlan,
+    agent_plan::{AgentPlan, conversation_button, planning_turn},
     agent_workbench::{
         AgentWorkbench, add_repository, create_isolated_workspace, owner_in_window, review,
         source_repository, visit_conversation,
     },
     session_diff::preview_editor,
     task_merge::{Preview, Target, TestReport, Worker},
-    task_store::{Dependency, Lease, Progress, Record, Role, TaskStore},
+    task_plan,
+    task_store::{Dependency, Lease, MAX_REPAIRS, Progress, Record, Role, TaskStore},
 };
 use crate::{
     AgentInitialContent, AgentThreadSource, ConversationView, conversation_view::ConversationStatus,
@@ -195,7 +200,14 @@ impl Assignment {
             );
         }
         let (provider, name) = role.provider()?;
-        let mut instructions = role.instructions.clone();
+        let mut instructions = if let Some(repair) = &self.worker.repair {
+            format!(
+                "Repair the combined changes. {}\nDiagnosis: {}\nPreserve the other assignments. Do not weaken tests, change test configuration or bypass checks. Relay will rerun the approved tests.",
+                role.instructions, repair.reason
+            )
+        } else {
+            role.instructions.clone()
+        };
         if !handoff.is_empty() {
             instructions.push_str("\n\nMerged prerequisites (reference only)\n");
             instructions.push_str(handoff);
@@ -281,6 +293,7 @@ impl Team {
                 let worker = Worker {
                     name: name.into(),
                     root,
+                    repair: None,
                 };
                 let verified = worker.clone();
                 let target = target.clone();
@@ -358,6 +371,10 @@ impl Team {
         window: &Window,
         cx: &App,
     ) -> Result<()> {
+        ensure!(
+            self.assignments.len() == record.roles.len(),
+            "Missing task assignments"
+        );
         for (assignment, role) in self.assignments.iter().zip(&record.roles) {
             let worker = &assignment.worker;
             ensure!(
@@ -365,11 +382,28 @@ impl Team {
                 "Wait for {} to finish and resolve any requests in Inbox",
                 worker.name
             );
+            let (_, owner) = owner_in_window(&assignment.workspace, window, cx)?;
+            if let Some(panel) = owner.read(cx).panel::<AgentPanel>(cx) {
+                ensure!(
+                    !panel
+                        .read(cx)
+                        .hub_threads(false, cx)
+                        .iter()
+                        .any(|(_, status)| {
+                            status.needs_input()
+                                || matches!(
+                                    status,
+                                    ConversationStatus::Running | ConversationStatus::Unconfirmed
+                                )
+                        }),
+                    "A session in {}'s worktree is active or needs attention",
+                    worker.name
+                );
+            }
             let Some(conversation) = assignment.view() else {
                 continue;
             };
             let view = conversation.read(cx);
-            let (_, owner) = owner_in_window(&assignment.workspace, window, cx)?;
             ensure!(
                 view.root_thread(cx)
                     .is_some_and(|thread| thread.read(cx).project() == owner.read(cx).project())
@@ -396,6 +430,10 @@ impl Team {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Dispatch,
+    Adapt,
+    Diagnose,
+    AutoMerge,
+    Authorize(Mode),
     Check,
     Test,
     Merge,
@@ -405,6 +443,10 @@ impl Operation {
     fn label(self) -> &'static str {
         match self {
             Self::Dispatch => "Preparing worktrees…",
+            Self::Adapt => "Revising assignments after upstream merges…",
+            Self::Diagnose => "Diagnosing test failure…",
+            Self::AutoMerge => "Merging the tested changes locally…",
+            Self::Authorize(_) => "Waiting for automation approval…",
             Self::Check => "Checking for conflicts…",
             Self::Test => "Testing the combined changes…",
             Self::Merge => "Confirming merge…",
@@ -416,6 +458,8 @@ enum Outcome {
     Registered(Record, Arc<Lease>),
     Checked(Preview),
     Tested(TestReport),
+    Repair(Role, Assignment),
+    Approved(Automation),
     Merged(String),
     Cancelled,
 }
@@ -428,6 +472,8 @@ pub(super) struct AgentTask {
     command: Entity<Editor>,
     dependencies: Vec<Dependency>,
     retry_limit: u8,
+    automation: Option<Automation>,
+    analysis: Option<(WeakEntity<Workspace>, Entity<ConversationView>)>,
     record: Option<Record>,
     lease: Option<Arc<Lease>>,
     scheduler: Option<Task<()>>,
@@ -521,6 +567,8 @@ impl AgentTask {
             command,
             dependencies: Vec::new(),
             retry_limit: 0,
+            automation: None,
+            analysis: None,
             record: None,
             lease: None,
             scheduler: None,
@@ -676,8 +724,17 @@ impl AgentTask {
             this.saving = true;
             cx.notify();
         })?;
-        let team = Team::prepare(&source, &mut record, &lease, cx).await?;
+        let mut team = Team::prepare(&source, &mut record, &lease, cx).await?;
+        if this.read_with(cx, |this, _| this.automation.is_some())?
+            && !record.dependencies.is_empty()
+            && record.adjustment.is_none()
+            && record.roles.iter().all(|role| role.attempts == 0)
+        {
+            Self::adapt(this, &mut record, &mut team, lease.store.clone(), cx).await?;
+            save(&lease, &record, cx).await?;
+        }
         this.update(cx, |this, cx| {
+            this.busy = None;
             this.record = Some(record.clone());
             for assignment in &team.assignments {
                 if let Some(view) = assignment.view() {
@@ -743,6 +800,7 @@ impl AgentTask {
                     anyhow::Ok(())
                 })??;
             }
+            this.update_in(cx, |this, window, cx| this.advance(window, cx))?;
             if let Some(delay) = delay {
                 let timer = cx.background_executor().timer(delay);
                 let event = wake.recv();
@@ -882,6 +940,9 @@ impl AgentTask {
         cx: &mut AsyncWindowContext,
     ) -> Result<Outcome> {
         match operation {
+            Operation::Adapt => anyhow::bail!("Replanning runs before dispatch"),
+            Operation::Authorize(mode) => Self::authorize(this, mode, cx).await,
+            Operation::Diagnose => Self::diagnose(this, cx).await,
             Operation::Dispatch => {
                 this.update_in(cx, |this, window, cx| this.register(window, cx))??
                     .await
@@ -909,37 +970,59 @@ impl AgentTask {
                     ensure!(!script.trim().is_empty(), "Enter a test command");
                     anyhow::Ok((preview, script))
                 })??;
-                let report = cx
-                    .background_spawn(async move { preview.test(script).await })
-                    .await?;
+                let automatic = this.read_with(cx, |this, _| this.automation.is_some())?;
+                let test = cx.background_spawn(async move { preview.test(script).await });
+                let report = if automatic {
+                    let timeout = cx.background_executor().timer(Duration::from_secs(1800));
+                    futures::pin_mut!(timeout);
+                    match futures::future::select(test, timeout).await {
+                        futures::future::Either::Left((report, _)) => report?,
+                        futures::future::Either::Right(_) => anyhow::bail!(
+                            "Automated test exceeded 30 minutes. Inspect the command before continuing."
+                        ),
+                    }
+                } else {
+                    test.await?
+                };
                 Ok(Outcome::Tested(report))
             }
-            Operation::Merge => {
-                let answer = this.update_in(cx, |this, window, cx| {
-                    let team = this.ready(window, cx)?;
-                    let message = format!(
-                        "Create one local commit on {} at {:.10} in {}?\n\n{}\n\nTested with {}\n\n\
-                         This keeps the agent worktrees and skips commit hooks. Nothing will be pushed.",
-                        team.target.branch,
-                        team.target.base,
-                        team.target.root.display(),
-                        team.goal,
-                        this.command.read(cx).text(cx)
-                    );
-                    anyhow::Ok(window.prompt(
-                        PromptLevel::Warning,
-                        "Merge the tested changes?",
-                        Some(&message),
-                        &["Merge", "Cancel"],
-                        cx,
-                    ))
-                })??;
-                if answer.await? != 0 {
-                    return Ok(Outcome::Cancelled);
+            Operation::Merge | Operation::AutoMerge => {
+                if operation == Operation::Merge {
+                    let answer = this.update_in(cx, |this, window, cx| {
+                        let team = this.ready(window, cx)?;
+                        let message = format!(
+                            "Create one local commit on {} at {:.10} in {}?\n\n{}\n\nTested with {}\n\n\
+                             This keeps the agent worktrees and skips commit hooks. Nothing will be pushed.",
+                            team.target.branch,
+                            team.target.base,
+                            team.target.root.display(),
+                            team.goal,
+                            this.command.read(cx).text(cx)
+                        );
+                        anyhow::Ok(window.prompt(
+                            PromptLevel::Warning,
+                            "Merge the tested changes?",
+                            Some(&message),
+                            &["Merge", "Cancel"],
+                            cx,
+                        ))
+                    })??;
+                    if answer.await? != 0 {
+                        return Ok(Outcome::Cancelled);
+                    }
                 }
                 let (preview, mut record, lease, report, script) =
                     this.update_in(cx, |this, window, cx| {
                         this.ready(window, cx)?;
+                        if operation == Operation::AutoMerge {
+                            ensure!(
+                                this.automation
+                                    .as_ref()
+                                    .is_some_and(|approval| approval.mode == Mode::Merge
+                                        && approval.command == this.command.read(cx).text(cx)),
+                                "Automatic merge is not approved"
+                            );
+                        }
                         anyhow::Ok((
                             this.preview.clone().context("Check conflicts first")?,
                             this.record.clone().context("Missing task")?,
@@ -978,13 +1061,17 @@ impl AgentTask {
         }
         self.command.update(cx, |editor, _| {
             editor.set_read_only(
-                locked || self.merged.is_some() || (self.record.is_some() && self.team.is_none()),
+                locked
+                    || self.automation.is_some()
+                    || self.merged.is_some()
+                    || (self.record.is_some() && self.team.is_none()),
             )
         });
     }
 
     fn finish(&mut self, result: Result<Outcome>, window: &mut Window, cx: &mut Context<Self>) {
-        self.busy = None;
+        let operation = self.busy.take();
+        self.analysis = None;
         match result {
             Ok(Outcome::Registered(record, lease)) => {
                 if self.record.is_none()
@@ -1016,12 +1103,31 @@ impl AgentTask {
                 self.diff = Some(cx.new(|cx| preview_editor(preview.patch.clone(), window, cx)));
                 self.preview = Some(Arc::new(preview));
             }
+            Ok(Outcome::Approved(approval)) => {
+                self.automation = Some(approval);
+                self.preview = None;
+                self.report = None;
+                self.diff = None;
+                self.output = None;
+                self.show_output = false;
+            }
+            Ok(Outcome::Repair(role, assignment)) => {
+                if let (Some(record), Some(team)) = (&mut self.record, &mut self.team) {
+                    record.roles.push(role);
+                    team.assignments.push(assignment);
+                    self.preview = None;
+                    self.report = None;
+                    self.diff = None;
+                    self.saving = true;
+                }
+            }
             Ok(Outcome::Tested(report)) => {
                 self.output = Some(cx.new(|cx| preview_editor(report.log.clone(), window, cx)));
                 self.report = Some(Arc::new(report));
                 self.show_output = true;
             }
             Ok(Outcome::Merged(commit)) => {
+                self.automation = None;
                 if let Some(record) = &mut self.record {
                     record.merged = Some(commit.clone());
                 }
@@ -1032,10 +1138,17 @@ impl AgentTask {
                 self.show_output = false;
                 cx.emit(ItemEvent::UpdateTab);
             }
-            Ok(Outcome::Cancelled) => {}
+            Ok(Outcome::Cancelled) => self.automation = None,
             Err(error) => {
-                let message = format!("{error:#}");
+                self.automation = None;
+                let mut message = format!("{error:#}");
                 self.error = message.lines().next().map(str::to_owned);
+                if operation == Some(Operation::Diagnose)
+                    && let Some(report) = &self.report
+                {
+                    message.push_str("\n\n");
+                    message.push_str(&report.log);
+                }
                 self.output = Some(cx.new(|cx| preview_editor(message, window, cx)));
                 self.show_output = true;
             }
@@ -1054,11 +1167,16 @@ impl AgentTask {
         panel: &Entity<AgentPanel>,
         record: Record,
         lease: Lease,
+        mode: Mode,
         window: &mut Window,
         cx: &mut App,
     ) {
         let task = cx.new(|cx| Self::restore(source, record.clone(), window, cx));
-        task.update(cx, |task, cx| task.run(record, Arc::new(lease), window, cx));
+        task.update(cx, |task, cx| {
+            task.automation = mode.approval(&record);
+            task.lock_fields(false, cx);
+            task.run(record, Arc::new(lease), window, cx);
+        });
         panel.update(cx, |panel, cx| {
             panel.relay_tasks.push(task);
             cx.emit(super::AgentPanelEvent::EntryChanged);
@@ -1080,6 +1198,13 @@ impl AgentTask {
     }
 
     pub(super) fn status(&self, cx: &App) -> (String, Color) {
+        if let Some((_, view)) = self.analysis_view() {
+            let status = view.read(cx).status(cx);
+            if status.needs_input() {
+                let (label, color) = status.label();
+                return (format!("Planner · {label}"), color);
+            }
+        }
         if let Some(operation) = self.busy {
             return (operation.label().into(), Color::Accent);
         }
@@ -1312,11 +1437,17 @@ impl AgentTask {
 
     fn render_assignment(
         &self,
+        index: usize,
         assignment: &Assignment,
         role: &Role,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let name = &assignment.worker.name;
+        let label_name = if assignment.worker.repair.is_some() {
+            format!("{name} · Repair")
+        } else {
+            name.clone()
+        };
         let owner = assignment.workspace.clone();
         let conversation = assignment.conversation.clone();
         let view = assignment.view();
@@ -1329,7 +1460,6 @@ impl AgentTask {
                 Progress::Failed => ("Failed", Color::Error),
                 _ => ("Starting…", Color::Muted),
             });
-        let provider = role.provider.clone();
         let title = format!("{} · {}", assignment.worker.root.display(), name);
         let path = assignment.worker.root.display().to_string();
         h_flex()
@@ -1338,7 +1468,7 @@ impl AgentTask {
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
             .py_1()
-            .child(Label::new(name.clone()).color(Color::Accent))
+            .child(Label::new(label_name).color(Color::Accent))
             .child(
                 Label::new(format!("Attempt {}", role.attempts))
                     .size(LabelSize::Small)
@@ -1349,15 +1479,13 @@ impl AgentTask {
                     && self.merged.is_none(),
                 |row| {
                     row.child(
-                        Button::new(format!("retry-{name}"), "Retry")
+                        Button::new(format!("retry-{index}"), "Retry")
                             .disabled(self.saving || self.busy.is_some())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let (Some(team), Some(record)) = (&mut this.team, &this.record)
-                                    && let Some((assignment, _)) = team
-                                        .assignments
-                                        .iter_mut()
-                                        .zip(&record.roles)
-                                        .find(|(_, role)| role.provider == provider)
+                                if let Some(assignment) = this
+                                    .team
+                                    .as_mut()
+                                    .and_then(|team| team.assignments.get_mut(index))
                                 {
                                     assignment.retry_requested = true;
                                     this.wake();
@@ -1371,12 +1499,12 @@ impl AgentTask {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .id(format!("assignment-{name}"))
+                    .id(format!("assignment-{index}"))
                     .tooltip(Tooltip::text(path))
                     .child(Label::new(assignment.instructions.clone()).truncate()),
             )
             .child(
-                Button::new(format!("message-{name}"), label)
+                Button::new(format!("message-{index}"), label)
                     .color(color)
                     .disabled(view.is_none())
                     .tooltip(Tooltip::text(
@@ -1394,7 +1522,7 @@ impl AgentTask {
                     }),
             )
             .child(
-                Button::new(format!("diff-{name}"), "Diff")
+                Button::new(format!("diff-{index}"), "Diff")
                     .disabled(view.is_none())
                     .on_click(move |_, window, cx| {
                         if let Some(conversation) = &conversation {
@@ -1438,6 +1566,7 @@ impl AgentTask {
             })
             .when(waiting, |body| body.child(h_flex().child(
                 Button::new("pause-task", "Pause queue").on_click(cx.listener(|this, _, _, cx| {
+                    this.automation = None;
                     this.scheduler = None;
                     this.wake = None;
                     this.lease = None;
@@ -1458,8 +1587,11 @@ impl AgentTask {
         } else {
             None
         };
-        let disabled =
-            self.saving || self.busy.is_some() || self.merged.is_some() || unavailable.is_some();
+        let disabled = self.saving
+            || self.busy.is_some()
+            || self.automation.is_some()
+            || self.merged.is_some()
+            || unavailable.is_some();
         let passed = self.report.as_ref().is_some_and(|report| {
             report.passed && report.command == self.command.read(cx).text(cx)
         });
@@ -1507,12 +1639,9 @@ impl AgentTask {
                     .color(Color::Muted)
                     .truncate(),
             )
-            .children(
-                team.assignments
-                    .iter()
-                    .zip(&record.roles)
-                    .map(|(assignment, role)| self.render_assignment(assignment, role, cx)),
-            )
+            .children(team.assignments.iter().zip(&record.roles).enumerate().map(
+                |(index, (assignment, role))| self.render_assignment(index, assignment, role, cx),
+            ))
             .child(
                 Label::new("Test command · local shell in a temporary checkout")
                     .size(LabelSize::Small)
@@ -1525,7 +1654,25 @@ impl AgentTask {
                     .flex_wrap()
                     .child(div().debug_selector(|| "task-check".into()).child(check))
                     .child(div().debug_selector(|| "task-test".into()).child(test))
-                    .child(div().debug_selector(|| "task-merge".into()).child(merge)),
+                    .child(div().debug_selector(|| "task-merge".into()).child(merge))
+                    .when(self.automation.is_none() && self.merged.is_none(), |row| {
+                        row.children([Mode::Verify, Mode::Merge].into_iter().map(|mode| {
+                            Button::new(format!("auto-{}", mode.label()), mode.label())
+                                .disabled(
+                                    self.saving
+                                        || self.busy.is_some()
+                                        || record.roles.iter().any(|role| {
+                                            matches!(
+                                                role.progress,
+                                                Progress::Stopped | Progress::Failed
+                                            )
+                                        }),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.execute(Operation::Authorize(mode), window, cx)
+                                }))
+                        }))
+                    }),
             )
             .when_some(unavailable, |body, error| {
                 body.child(
@@ -1639,12 +1786,15 @@ impl Render for AgentTask {
             .gap_2()
             .p_3()
             .child(Label::new(status).color(color).truncate())
+            .child(self.automation_controls(cx.entity().downgrade(), cx))
             .when_some(self.record.as_ref(), |body, record| {
-                let body = body.children(record.dependencies.iter().map(|item| {
-                    Label::new(format!("Requires  {}", item.label()))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                }));
+                let body =
+                    body.child(Self::decisions(record))
+                        .children(record.dependencies.iter().map(|item| {
+                            Label::new(format!("Requires  {}", item.label()))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                        }));
                 if let Some(team) = &self.team {
                     body.child(self.render_team(team, record, window, cx))
                 } else {

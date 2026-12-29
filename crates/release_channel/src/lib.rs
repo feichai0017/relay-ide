@@ -8,7 +8,7 @@ use gpui::{App, Global};
 use semver::Version;
 
 /// Kept separate from the upstream version used for protocol compatibility.
-pub const RELAY_VERSION: &str = "0.6.0";
+pub const RELAY_VERSION: &str = "0.7.0";
 
 const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 
