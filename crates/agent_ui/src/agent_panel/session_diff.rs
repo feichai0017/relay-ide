@@ -22,7 +22,7 @@ use text::LineEnding;
 use ui::{Tooltip, prelude::*};
 use util::{ResultExt as _, truncate_and_trailoff};
 use workspace::{
-    Workspace,
+    MultiWorkspace, Workspace,
     item::{Item, ItemEvent},
 };
 
@@ -330,8 +330,22 @@ async fn restore_files(
             after: edit.after,
         });
     }
-    workspace.update_in(cx, |workspace, window, cx| {
-        ensure!(workspace.project() == &project, "The project has changed");
+    let workspace = workspace
+        .upgrade()
+        .context("The source project was closed")?;
+    cx.update(|window, cx| {
+        let projects = window
+            .root::<MultiWorkspace>()
+            .flatten()
+            .context("The window was closed")?;
+        ensure!(
+            projects
+                .read(cx)
+                .workspaces()
+                .any(|candidate| candidate == &workspace)
+                && workspace.read(cx).project() == &project,
+            "The source project was closed or changed"
+        );
         ensure!(
             thread.read(cx).status() == ThreadStatus::Idle,
             "Wait for this session to finish"
@@ -341,23 +355,31 @@ async fn restore_files(
             validate_buffer(target.buffer.read(cx), &target.path, &target.after, cx)
                 .with_context(|| target.path.display().to_string())?;
         }
-        for target in targets {
-            workspace.open_project_item::<Editor>(
-                None,
-                target.buffer.clone(),
-                true,
-                true,
-                false,
-                false,
-                window,
-                cx,
-            );
-            target.buffer.update(cx, |buffer, cx| {
-                buffer.finalize_last_transaction();
-                buffer.set_text(target.before, cx);
-                buffer.finalize_last_transaction();
+        if projects.read(cx).workspace() != &workspace {
+            projects.update(cx, |projects, cx| {
+                projects.retain_active_workspace(cx);
+                projects.activate(workspace.clone(), None, window, cx);
             });
         }
+        workspace.update(cx, |workspace, cx| {
+            for target in targets {
+                workspace.open_project_item::<Editor>(
+                    None,
+                    target.buffer.clone(),
+                    true,
+                    true,
+                    false,
+                    false,
+                    window,
+                    cx,
+                );
+                target.buffer.update(cx, |buffer, cx| {
+                    buffer.finalize_last_transaction();
+                    buffer.set_text(target.before, cx);
+                    buffer.finalize_last_transaction();
+                });
+            }
+        });
         anyhow::Ok(())
     })?
 }
@@ -385,15 +407,32 @@ impl SessionDiff {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        Self::open_for_project(
+            workspace,
+            workspace.weak_handle(),
+            thread,
+            agent,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_for_project(
+        workspace: &mut Workspace,
+        source: WeakEntity<Workspace>,
+        thread: Entity<AcpThread>,
+        agent: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
         let existing = workspace
             .items_of_type::<Self>(cx)
-            .find(|view| view.read(cx).thread == thread);
+            .find(|view| view.read(cx).thread == thread && view.read(cx).workspace == source);
         if let Some(view) = existing {
             view.update(cx, |view, cx| view.refresh(window, cx));
             workspace.activate_item(&view, true, true, window, cx);
             return;
         }
-        let workspace_handle = workspace.weak_handle();
         let view = cx.new(|cx| {
             let subscription =
                 cx.subscribe_in(&thread, window, |this: &mut Self, _, event, window, cx| {
@@ -412,7 +451,7 @@ impl SessionDiff {
                     }
                 });
             let mut view = Self {
-                workspace: workspace_handle,
+                workspace: source,
                 thread,
                 agent,
                 history: History::default(),
@@ -718,11 +757,13 @@ impl SessionDiff {
             )
             .when_some(selected.reversible_edit().cloned(), |row, edit| {
                 row.child(
-                    Button::new("restore-file", "Restore file")
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.restore(vec![edit.clone()], window, cx)
-                        })),
+                    div().debug_selector(|| "restore-file".to_string()).child(
+                        Button::new("restore-file", "Restore file")
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.restore(vec![edit.clone()], window, cx)
+                            })),
+                    ),
                 )
             })
             .when(can_restore_all, |row| {

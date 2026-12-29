@@ -86,6 +86,11 @@ pub fn init(cx: &mut App) {
         cx,
     );
 
+    git_ui_core::set_project_diff_opener(
+        |workspace, window, cx| ProjectDiff::deploy_at(workspace, None, window, cx),
+        cx,
+    );
+
     git_ui_core::set_file_history_opener(
         |workspace, project_path, window, cx| {
             let Some((repo_id, log_source)) =

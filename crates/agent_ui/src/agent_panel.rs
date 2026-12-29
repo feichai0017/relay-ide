@@ -1,4 +1,5 @@
 mod agent_hub;
+mod agent_workbench;
 mod session_diff;
 
 use std::{
@@ -475,6 +476,9 @@ pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
+                .register_action(|workspace, _: &crate::OpenAgentWorkbench, window, cx| {
+                    agent_workbench::AgentWorkbench::open(workspace, None, window, cx);
+                })
                 .register_action(|workspace, _: &crate::OpenAgentHub, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| {
@@ -8567,7 +8571,7 @@ mod tests {
 
     /// Sets up two workspaces in one window with a shared fake filesystem
     /// and returns both workspace entities and the [`VisualTestContext`].
-    async fn setup_workspaces(
+    pub(super) async fn setup_workspaces(
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, Entity<Workspace>, VisualTestContext) {
         init_test(cx);

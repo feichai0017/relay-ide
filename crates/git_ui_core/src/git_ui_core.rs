@@ -86,6 +86,33 @@ pub fn build_branch_picker(
     Some(builder(workspace, repository, window, cx))
 }
 
+type ProjectDiffOpener = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+
+struct ProjectDiffOpenerGlobal(Rc<ProjectDiffOpener>);
+
+impl Global for ProjectDiffOpenerGlobal {}
+
+pub fn set_project_diff_opener(
+    opener: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    cx: &mut App,
+) {
+    cx.set_global(ProjectDiffOpenerGlobal(Rc::new(opener)));
+}
+
+pub fn open_project_diff(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> anyhow::Result<()> {
+    let opener = cx
+        .try_global::<ProjectDiffOpenerGlobal>()
+        .ok_or_else(|| anyhow::anyhow!("Git diff is unavailable in this editor"))?
+        .0
+        .clone();
+    opener(workspace, window, cx);
+    Ok(())
+}
+
 type FileHistoryOpener = dyn Fn(&mut Workspace, &ProjectPath, &mut Window, &mut Context<Workspace>);
 
 struct FileHistoryOpenerGlobal(Rc<FileHistoryOpener>);

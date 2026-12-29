@@ -285,6 +285,8 @@ actions!(
     [
         /// Opens the Agent Hub for the current project.
         OpenAgentHub,
+        /// Manage agent worktrees, review changes and handle requests across projects in this window.
+        OpenAgentWorkbench,
         /// Reviews the current agent session or one conversation turn.
         OpenSessionDiff,
         /// Toggles the menu to create new agent threads.

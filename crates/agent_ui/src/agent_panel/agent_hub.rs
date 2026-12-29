@@ -11,13 +11,13 @@ use crate::{
     conversation_view::ConversationStatus,
 };
 
-const PROVIDERS: [(&str, &str); 3] = [
+pub(super) const PROVIDERS: [(&str, &str); 3] = [
     (agent_servers::CODEX_ID, "Codex"),
     (agent_servers::CLAUDE_AGENT_ID, "Claude Code"),
     ("antigravity-acp", "Antigravity"),
 ];
 
-fn installed_provider<'a>(
+pub(super) fn installed_provider<'a>(
     agents: impl Iterator<Item = &'a AgentId>,
     registry_id: &str,
     name: &str,
@@ -29,11 +29,11 @@ fn installed_provider<'a>(
 }
 
 impl ConversationStatus {
-    fn needs_input(self) -> bool {
+    pub(super) fn needs_input(self) -> bool {
         matches!(self, Self::Approval | Self::Question | Self::SignIn)
     }
 
-    fn label(self) -> (&'static str, Color) {
+    pub(super) fn label(self) -> (&'static str, Color) {
         match self {
             Self::Connecting => ("Connecting", Color::Muted),
             Self::SignIn => ("Sign in", Color::Warning),
@@ -72,6 +72,34 @@ fn message_preview(thread: &AcpThread) -> Option<SharedString> {
     })
 }
 
+pub(super) fn thread_summary(
+    view: &ConversationView,
+    cx: &App,
+) -> (SharedString, SharedString, Option<SharedString>) {
+    let agent_id = view.agent_key().id();
+    let agent_name = PROVIDERS
+        .iter()
+        .find(|(id, _)| *id == agent_id.as_ref())
+        .map(|(_, name)| SharedString::from(*name))
+        .unwrap_or_else(|| view.agent_key().label());
+    let title = view
+        .title_override(cx)
+        .or_else(|| {
+            view.root_thread(cx)
+                .and_then(|thread| thread.read(cx).title())
+        })
+        .unwrap_or_else(|| view.title(cx));
+    let preview = view
+        .pending_input_description(cx)
+        .and_then(|description| description.trim_start().lines().next())
+        .map(|description| truncate_and_trailoff(description, 100).into())
+        .or_else(|| {
+            view.root_thread(cx)
+                .and_then(|thread| message_preview(thread.read(cx)))
+        });
+    (agent_name, title, preview)
+}
+
 impl AgentPanel {
     fn hub_conversation_views(&self) -> Vec<Entity<ConversationView>> {
         let mut views = self.conversation_views();
@@ -84,7 +112,7 @@ impl AgentPanel {
         views
     }
 
-    fn activate_hub_thread(
+    pub(super) fn activate_hub_thread(
         &mut self,
         thread_id: ThreadId,
         window: &mut Window,
@@ -120,6 +148,26 @@ impl AgentPanel {
             .gap_1()
             .px_1()
             .pb_1()
+            .child(
+                Button::new("agent-workbench", "Workbench")
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::GitWorktree).size(IconSize::XSmall))
+                    .tooltip(Tooltip::text(
+                        "Open all projects, worktrees and requests in this window",
+                    ))
+                    .on_click({
+                        let workspace = self.workspace.clone();
+                        move |_, window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    super::agent_workbench::AgentWorkbench::open(
+                                        workspace, None, window, cx,
+                                    );
+                                })
+                                .log_err();
+                        }
+                    }),
+            )
             .children(PROVIDERS.map(|(registry_id, name)| {
                 let installed = installed_provider(servers.external_agents(), registry_id, name);
                 let button = Button::new(format!("hub-new-{registry_id}"), name)
@@ -170,27 +218,7 @@ impl AgentPanel {
         let active = self.active_conversation_view() == Some(view);
         let view = view.read(cx);
         let thread_id = view.parent_id();
-        let agent_id = view.agent_key().id();
-        let agent_name = PROVIDERS
-            .iter()
-            .find(|(id, _)| *id == agent_id.as_ref())
-            .map(|(_, name)| SharedString::from(*name))
-            .unwrap_or_else(|| view.agent_key().label());
-        let title = view
-            .title_override(cx)
-            .or_else(|| {
-                view.root_thread(cx)
-                    .and_then(|thread| thread.read(cx).title())
-            })
-            .unwrap_or_else(|| view.title(cx));
-        let preview = view
-            .pending_input_description(cx)
-            .and_then(|description| description.trim_start().lines().next())
-            .map(|description| truncate_and_trailoff(description, 100).into())
-            .or_else(|| {
-                view.root_thread(cx)
-                    .and_then(|thread| message_preview(thread.read(cx)))
-            });
+        let (agent_name, title, preview) = thread_summary(view, cx);
         let (label, color) = status.label();
         h_flex()
             .flex_none()
@@ -270,7 +298,11 @@ impl AgentPanel {
             })
     }
 
-    pub(super) fn render_agent_hub(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn hub_threads(
+        &self,
+        include_active_draft: bool,
+        cx: &App,
+    ) -> Vec<(Entity<ConversationView>, ConversationStatus)> {
         let mut threads = self
             .hub_conversation_views()
             .into_iter()
@@ -278,7 +310,7 @@ impl AgentPanel {
                 let status = view.read(cx).status(cx);
                 if status == ConversationStatus::Ready
                     && view.read(cx).agent_key().is_native()
-                    && self.active_conversation_view() != Some(&view)
+                    && (!include_active_draft || self.active_conversation_view() != Some(&view))
                     && !self.draft_has_content(&view, cx)
                 {
                     return None;
@@ -287,6 +319,11 @@ impl AgentPanel {
             })
             .collect::<Vec<_>>();
         threads.sort_by_key(|(view, status)| (!status.needs_input(), view.entity_id()));
+        threads
+    }
+
+    pub(super) fn render_agent_hub(&self, cx: &Context<Self>) -> impl IntoElement {
+        let threads = self.hub_threads(true, cx);
         let waiting = threads
             .iter()
             .filter(|(_, status)| status.needs_input())

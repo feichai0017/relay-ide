@@ -3,17 +3,19 @@
 
 # Relay
 
-Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. Version 0.2 adds **Session Diff** to **Agent Hub**.
+Relay is a personal fork of [Zed](https://github.com/zed-industries/zed) for working with multiple coding agents in one editor. Version 0.3 adds **Agent Workbench** for managing repositories, isolated Git worktrees, code reviews and approvals in one window.
 
 ## 本地使用
 
 1. 在 macOS 上，从本仓库运行 `./script/bundle-relay-dev` 构建后，双击 `target/debug/Relay Dev.app` 即可启动。如果已将应用复制到个人的「应用程序」目录，就可以在任何项目目录运行 `"$HOME/Applications/Relay Dev.app/Contents/MacOS/cli" .` 打开当前项目。首次构建所需的工具见下方说明。
-2. 打开项目文件夹，选择 **View → Agent Hub**。第一次使用时，点击对应 Agent 的下载图标，在 ACP Registry 安装适配器。回到面板，点击 `+` 新建会话并按提示登录。Claude Code 在注册表里的名称是 **Claude Agent**。
-3. 发出第一条消息后，可以切到另一个 Agent 继续工作。点击 **Inbox** 处理审批或回复问题。每条消息只发给当前会话。
-4. 在会话行点 **Diff**。**Session** 查看累计改动，**Turn 1**、**Turn 2** 分别查看每次发消息后的改动。选中文件可查看增删行。点击 **Refresh** 可以在运行中重新读取记录。
+2. 打开一个本地 Git 仓库的根目录，选择 **View → Agent Workbench**。点 **Add repository** 可多选其他仓库的根目录。每个目录会作为独立项目留在当前窗口。遇到受限模式时，请先打开对应项目检查信任设置。
+3. 第一次使用时，点对应 Agent 的下载图标，在 ACP Registry 安装适配器。Claude Code 在注册表里叫 **Claude Agent**。回到工作台，在目标仓库的 **New worktree** 行点 `+ Codex`、`+ Claude Code` 或 `+ Antigravity`，按提示登录后发送消息。要直接编辑当前目录，可以使用 **View → Agent Hub** 里的加号。
+4. 在工作台点 **Inbox** 查看所有项目的待处理请求，点击请求进入原会话核对和审批。在会话行点 **Diff**，可将多个仓库的审阅标签并排保留在当前编辑区。**Session** 查看累计改动，**Turn 1**、**Turn 2** 分别查看每轮改动。**Git diff** 查看对应项目尚未提交的修改。
 5. 会话空闲后，可用 **Restore file** 恢复有完整前后快照的已有文件。如果整组改动都能安全恢复，可以点 **Restore turn** 或 **Restore session**。确认后改动会在编辑器中打开，可用撤销键回退，保存行为遵循当前自动保存设置。
 
-直接写入的快照只保留在本次加载的会话中。历史会话能展示哪些改动取决于适配器重新提供的记录。仅通过终端写入且没有上报的修改请在 Git 面板检查。只有补丁、缺少原文或新增的文件只提供预览。文件有后续变化或未保存编辑时，Relay 会停止恢复。
+新 Worktree 从当前提交以 detached HEAD 创建。原目录里未提交的修改不会复制过去。要保留成果，可在新目录运行 `git switch -c 分支名` 后提交。Worktree 共享 Git 历史和分支引用，Agent 的文件访问范围仍取决于各自的权限。关闭审阅标签不会合并或删除 Worktree。
+
+直接写入的快照只保留在本次加载的会话中。历史会话能展示哪些改动取决于适配器重新提供的记录。仅通过终端写入且没有上报的修改请在 Git 面板检查。只有补丁、缺少原文或新增的文件只提供预览。跨仓库恢复会打开来源项目。文件有后续变化或未保存编辑时，Relay 会停止恢复。
 
 ## Run Relay
 
@@ -26,6 +28,14 @@ cargo run --locked -p zed --bin relay
 On macOS, you can compile Metal shaders at runtime with `cargo run --locked -p zed --bin relay --features gpui_platform/runtime_shaders`. For a local development app with an embedded CLI and assets, run `./script/bundle-relay-dev` and open `target/debug/Relay Dev.app`.
 
 Relay has its own user settings and data directories. On macOS they are `~/.config/relay` and `~/Library/Application Support/Relay`. The project-level `.zed` configuration, Rust package name `zed` and upstream compatibility version are preserved. Relay does not poll for Zed updates.
+
+## Use Agent Workbench
+
+Choose **View → Agent Workbench**, click **Workbench** in Agent Hub, or run **agent: open agent workbench**. Use **Add repository** to select one or more local Git roots. Each opens as a separate project in this window. The workbench lists projects and linked worktrees held by the window. It shows their paths, branches, change counts and live conversations. Use **Open** to switch projects.
+
+The provider buttons under **New worktree** use the editor’s Git worktree service. Each launch creates a fresh detached checkout of the selected repository’s HEAD in the configured `git.worktree_directory`. It leaves uncommitted work in place. Open a single trusted local repository root per project to enable this action. The normal create-worktree setup hooks apply. Worktrees share Git metadata and provider permissions still govern access outside the working directory. Create a branch in the new checkout before committing work you want to keep.
+
+**Inbox** filters to conversations awaiting approval, a reply or sign-in. Select a request to review the original agent’s full prompt and options. **Diff** keeps session reviews from multiple projects in the same editor. Restoring a change opens the original project after validation. **Git diff** switches to the selected project’s uncommitted changes, including changes made outside ACP.
 
 ## Use Agent Hub
 
@@ -50,7 +60,7 @@ Relay groups completed tool diffs and direct ACP file writes by user message. It
 
 **Restore file** requires an existing local project file with complete before and after text. A selection with multiple distinct restorable files also offers **Restore turn** or **Restore session**. Relay asks for confirmation and checks every file against its recorded result before editing any buffer. New files, patch-only reports and incomplete snapshots are preview-only. Unsaved edits, conflicts and changed files block restore. Restores are undoable in each editor and follow your autosave settings. The conversation history stays intact.
 
-Run `cargo test --locked -p agent_ui agent_hub` and `cargo test --locked -p agent_ui session_diff` for the focused tests. These use simulated ACP agents and need no provider credentials.
+Run `cargo test --locked -p agent_ui --lib agent_workbench`, `cargo test --locked -p agent_ui --lib agent_hub` and `cargo test --locked -p agent_ui --lib session_diff` for the focused tests. These use simulated ACP agents and need no provider credentials.
 
 ### Upstream
 

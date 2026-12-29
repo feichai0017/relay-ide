@@ -48,6 +48,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
     ];
 
     if !DisableAiSettings::get_global(cx).disable_ai {
+        view_items.push(MenuItem::action(
+            "Agent Workbench",
+            agent_ui::OpenAgentWorkbench,
+        ));
         view_items.push(MenuItem::action("Agent Hub", agent_ui::OpenAgentHub));
         view_items.push(MenuItem::action("Agent Panel", assistant::ToggleFocus));
     }
